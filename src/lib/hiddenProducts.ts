@@ -225,6 +225,17 @@ export function isExcludedCatalogItem(product: Partial<Product> | any): boolean 
     return true;
   }
 
+  // 13i. Oversized Box Trip Side Bordada (OBTSB500)
+  if (
+    rawSku.startsWith('obtsb500') ||
+    (/\boversized\b/i.test(allCatalogText) &&
+      /\bbox\b/i.test(allCatalogText) &&
+      /\b(?:trip\s*side|tripside)\b/i.test(allCatalogText) &&
+      /\bbordad[ao]\b/i.test(allCatalogText))
+  ) {
+    return true;
+  }
+
   // 14. Chronic multi color e Camisetas Chronic / Tripside originais multi-cor
   const isChronic = /\bchronic\b/i.test(allCatalogText);
   const isMultiColor = /\b(multi[\s-]*(?:cor(?:es)?|color(?:ido|ida|s)?)|multicolor(?:ido|ida)?)\b/i.test(allCatalogText);
