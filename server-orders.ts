@@ -1,6 +1,6 @@
 import fs from 'fs';
 import path from 'path';
-import { fetchFromBling, ensureBlingAuthorized } from './server-bling.js';
+import { fetchFromBling, ensureBlingAuthorized, getBlingStoreId } from './server-bling.js';
 import { addOrderToMelhorEnvioCart } from './server-melhor-envio.js';
 import {
   hasFirebaseAdminEnv,
@@ -508,8 +508,8 @@ function pickBestBlingProductMatch(
     }
 
     if (hasRealSize) {
-      const sizeEndRegex = new RegExp(`(?::|-|\\s)${sizeNorm}$`, 'i');
-      if (sizeEndRegex.test(pNameRaw.trim()) || sizeEndRegex.test(pNameNorm) || (pSku && pSku.endsWith(sizeNorm))) {
+      const sizeTokenRegex = new RegExp(`(?:^|[:;\\-\\s])(?:tam(?:anho)?[:\\s]*)?${sizeNorm}(?:$|[:;\\-\\s])`, 'i');
+      if (sizeTokenRegex.test(pNameRaw.trim()) || sizeTokenRegex.test(pNameNorm) || (pSku && pSku.endsWith(sizeNorm))) {
         score += 30;
       }
     }
@@ -564,23 +564,27 @@ async function resolveBlingProductIdBySku(
     try {
       // 1. Direct lookup by codigos[] (active products first)
       if (cleanSku) {
+        let activeLookupOk = false;
+        let allStatusLookupOk = false;
         try {
           const res = await fetchFromBling(
             `/produtos?codigos[]=${encodeURIComponent(cleanSku)}&criterio=2&limite=10`
           );
+          activeLookupOk = true;
           const list = Array.isArray(res?.data) ? res.data : [];
           const exactMatches = list.filter(
             (p: any) => String(p.codigo || '').trim().toLowerCase() === cleanSku.toLowerCase()
           );
-          if (exactMatches.length > 0) {
+          const candidateMatches = exactMatches.length > 0 ? exactMatches : list;
+          if (candidateMatches.length > 0) {
             codeCollides = true;
             const preferred =
-              pickBestBlingProductMatch(exactMatches, {
+              pickBestBlingProductMatch(candidateMatches, {
                 cleanSku,
                 cleanName,
                 selectedSize,
                 selectedColor,
-              }) || exactMatches[0];
+              }) || candidateMatches[0];
             if (preferred?.id) {
               const isParentWithVariantHint =
                 preferred.formato === 'V' &&
@@ -604,10 +608,12 @@ async function resolveBlingProductIdBySku(
             const allStatusRes = await fetchFromBling(
               `/produtos?codigos[]=${encodeURIComponent(cleanSku)}&criterio=5&limite=5`
             );
+            allStatusLookupOk = true;
             const allList = Array.isArray(allStatusRes?.data) ? allStatusRes.data : [];
-            const exactAny = allList.find(
-              (p: any) => String(p.codigo || '').trim().toLowerCase() === cleanSku.toLowerCase()
-            );
+            const exactAny =
+              allList.find(
+                (p: any) => String(p.codigo || '').trim().toLowerCase() === cleanSku.toLowerCase()
+              ) || allList[0];
             if (exactAny) {
               codeCollides = true;
               if (exactAny.situacao === 'A' && exactAny.id) {
@@ -617,6 +623,11 @@ async function resolveBlingProductIdBySku(
           } catch {
             // continue to name fallback
           }
+        }
+
+        // If neither codigos[] check succeeded, assume possible collision so we never trigger code 27
+        if (!activeLookupOk && !allStatusLookupOk && !resolvedId && !parentFallbackId) {
+          codeCollides = true;
         }
       }
 
@@ -780,10 +791,13 @@ async function syncOrderToBling(params: {
   const shippingDiff = Math.max(0, Number((Number(params.total || 0) - itemsSubtotal).toFixed(2)));
   const paymentMethodBlingId = await getBlingPaymentMethodId(params.paymentMethod);
 
+  const blingStoreId = getBlingStoreId();
+
   const blingPayload: Record<string, any> = {
     numeroLoja: params.orderNumber,
     data: todayDate,
     dataSaida: todayDate,
+    loja: { id: blingStoreId },
     contato: { id: contactId },
     observacoes: `[STREET STORE SITE] Pedido ${params.orderNumber} | Pago via ${params.paymentMethod} (MP ID: ${params.paymentId}) | Cliente: ${params.customer.name || 'Cliente'} (${params.customer.email})${params.customer.phone ? ` | WhatsApp: ${params.customer.phone}` : ''}`,
     itens: blingItems,
@@ -856,13 +870,18 @@ async function syncOrderToBling(params: {
 
     console.error('[Orders Store] Falha no envio completo ao Bling ERP:', primaryErrorMsg);
 
-    // Clean fallback retry without optional parcelas / transporte, preserving produto: { id } whenever resolved
-    // and omitting codigo for unresolved items so Bling never rejects with duplicate item code [400]
+    // Clean fallback retry without optional parcelas / transporte, preserving loja.id and produto: { id }
+    // whenever resolved and omitting codigo for unresolved items (or on code 27 duplicate-code errors)
+    const isDuplicateItemCodeErr =
+      /"code"\s*:\s*27\b/i.test(primaryErrorMsg) ||
+      /j[aá]\s+existem/i.test(primaryErrorMsg) ||
+      /VALIDATION_ERROR/i.test(primaryErrorMsg);
     try {
       const fallbackPayload = {
         numeroLoja: params.orderNumber,
         data: todayDate,
         dataSaida: todayDate,
+        loja: { id: blingStoreId },
         contato: { id: contactId },
         observacoes: blingPayload.observacoes,
         itens: blingItems.map((it) => {
@@ -874,7 +893,7 @@ async function syncOrderToBling(params: {
           };
           if (it.produto?.id && Number(it.produto.id) > 0) {
             fallbackItem.produto = { id: Number(it.produto.id) };
-            if (it.codigo) {
+            if (it.codigo && !isDuplicateItemCodeErr) {
               fallbackItem.codigo = it.codigo;
             }
           }

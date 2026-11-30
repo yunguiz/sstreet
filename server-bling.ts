@@ -1694,6 +1694,13 @@ export function saveLocalBlingOrder(order: any): void {
   }
 }
 
+export const DEFAULT_BLING_STORE_ID = 206350173;
+
+export function getBlingStoreId(): number {
+  const parsed = Number(process.env.BLING_STORE_ID || DEFAULT_BLING_STORE_ID);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_BLING_STORE_ID;
+}
+
 /**
  * Creates sales order in Bling ERP (API v3 /pedidos/vendas) with local store backup
  */
@@ -1714,11 +1721,10 @@ export async function createBlingOrder(params: BlingOrderParams): Promise<{
 
   const blingPayload = {
     numero: parseInt(orderNumber.replace(/\D/g, '') || String(Date.now()).slice(-5), 10),
-    loja: {
-      id: Number(process.env.BLING_STORE_ID || 206350173),
-    },
+    numeroLoja: orderNumber,
     data: todayStr,
     dataPrevista: todayStr,
+    loja: { id: getBlingStoreId() },
     contato: {
       nome: params.customer.name || 'Cliente Street Store',
       tipoPessoa: 'F',
