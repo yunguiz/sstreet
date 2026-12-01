@@ -30,7 +30,7 @@ import {
 } from './lib/blingToken.js';
 import { syncAllBlingProdutosToFirestore, syncImageStoreToFirestore } from './lib/blingSyncProdutos.js';
 import { FieldValue } from 'firebase-admin/firestore';
-import { filterVisibleProducts, isExcludedCatalogItem } from './src/lib/hiddenProducts.js';
+import { filterVisibleProducts, isAlwaysVisibleCatalogItem, isExcludedCatalogItem } from './src/lib/hiddenProducts.js';
 import {
   detectColorFromText,
   inferStoreCategory,
@@ -310,18 +310,25 @@ async function loadCatalogFromFirestoreFallback(): Promise<any[]> {
           ];
 
       const totalStock = variantsList.reduce((acc, v) => acc + Math.max(0, Number(v.stock || 0)), 0);
-      if (totalStock <= 0) return;
+      const keepOutOfStockVisible = isAlwaysVisibleCatalogItem({
+        id: blingId,
+        blingId,
+        name: baseName,
+        integration: { sku: groupSku, blingId },
+      });
+      if (totalStock <= 0 && !keepOutOfStockVisible) return;
 
       const inStockVariants = variantsList.filter((v) => v.stock > 0);
-      const rawSizes = inStockVariants.map((v) => v.size).filter(Boolean);
+      const sourceVariantsForMeta = inStockVariants.length > 0 ? inStockVariants : variantsList;
+      const rawSizes = sourceVariantsForMeta.map((v) => v.size).filter(Boolean);
       const hasExplicit = rawSizes.some((s) => s !== 'Tamanho Único' && s !== 'Único');
       const activeSizes = hasExplicit
         ? sortSizes(rawSizes.filter((s) => s !== 'Tamanho Único' && s !== 'Único'))
         : ['Tamanho Único'];
 
-      if (hasExplicit && activeSizes.length === 0) return;
+      if (hasExplicit && activeSizes.length === 0 && !keepOutOfStockVisible) return;
 
-      const rawColors = inStockVariants
+      const rawColors = sourceVariantsForMeta
         .map((v) => (v.color ? detectColorFromName(v.color) || { name: v.color, hex: '#1a1a1a' } : null))
         .filter((c): c is { name: string; hex: string } => Boolean(c));
       const fallbackColor = rawColors.length === 0 ? detectColorFromName(baseName) : null;
@@ -374,7 +381,7 @@ async function loadCatalogFromFirestoreFallback(): Promise<any[]> {
         subcategory,
         price: priceVal,
         originalPrice: Math.round(priceVal * 1.3),
-        tag: totalStock <= 3 ? 'POUCAS UNIDADES' : null,
+        tag: totalStock > 0 && totalStock <= 3 ? 'POUCAS UNIDADES' : null,
         rating: 4.8 + ((numericId % 3) / 10),
         reviewsCount: 15 + (numericId % 40),
         images: finalImages,
@@ -412,7 +419,7 @@ async function loadCatalogFromFirestoreFallback(): Promise<any[]> {
       .sort((a, b) => Number(b.integration?.blingId || 0) - Number(a.integration?.blingId || 0))
       .map((p, idx) => ({
         ...p,
-        tag: (p.stockCount ?? 0) <= 3 ? 'POUCAS UNIDADES' : idx < 16 ? 'NOVO DROP' : null,
+        tag: (p.stockCount ?? 0) <= 0 ? null : ((p.stockCount ?? 0) <= 3 ? 'POUCAS UNIDADES' : idx < 16 ? 'NOVO DROP' : null),
       }));
     return filtered;
   } catch (err: any) {
@@ -833,9 +840,15 @@ async function buildAndCacheCatalog(options?: { forceImageSync?: boolean }) {
 
           // Total stock across actual sellable items/variants
           const totalStock = variantsList.reduce((acc, v) => acc + Math.max(0, v.stock), 0);
+          const keepOutOfStockVisible = isAlwaysVisibleCatalogItem({
+            id: String(group.id),
+            blingId: String(group.id),
+            name: group.baseName,
+            integration: { sku: groupSku, blingId: String(group.id) },
+          });
 
-          // Automatically hide out-of-stock products from the storefront
-          if (totalStock <= 0) {
+          // Automatically hide out-of-stock products from the storefront unless explicitly pinned visible
+          if (totalStock <= 0 && !keepOutOfStockVisible) {
             zeroStockFromBlingKeys.add(normalizedBaseName);
             if (groupSku) zeroStockFromBlingKeys.add(String(groupSku).toUpperCase().trim());
             for (const it of group.items) {
@@ -844,19 +857,20 @@ async function buildAndCacheCatalog(options?: { forceImageSync?: boolean }) {
             continue;
           }
 
-          // Strictly display ONLY sizes registered with stock > 0, sorted in canonical ascending order
+          // Strictly display ONLY sizes registered with stock > 0, falling back to all variant sizes for always-visible out-of-stock items
           const inStockParsed = parsedVariants.filter(pv => pv.stock > 0);
+          const sourceParsedForMeta = inStockParsed.length > 0 ? inStockParsed : parsedVariants;
           const hasExplicitSizes = parsedVariants.some(pv => pv.meta.hasExplicitSize);
           const activeSizes = hasExplicitSizes
-            ? sortSizes(inStockParsed.map(pv => pv.meta.size))
+            ? sortSizes(sourceParsedForMeta.map(pv => pv.meta.size))
             : ['Tamanho Único'];
 
-          if (hasExplicitSizes && activeSizes.length === 0) {
+          if (hasExplicitSizes && activeSizes.length === 0 && !keepOutOfStockVisible) {
             continue;
           }
 
           // Determine real colors strictly from in-stock sellable variants (never polluted by 0-stock variants or parent wash keywords)
-          const rawVariantColors = inStockParsed
+          const rawVariantColors = sourceParsedForMeta
             .map(pv => pv.meta.color)
             .filter((c): c is { name: string; hex: string } => Boolean(c));
           const fallbackBaseColor = rawVariantColors.length === 0 ? detectColorFromName(group.baseName) : null;
@@ -1282,13 +1296,15 @@ async function buildAndCacheCatalog(options?: { forceImageSync?: boolean }) {
     products.forEach((p) => ingestOrAggregate(p));
 
     const allConsolidatedProducts = Array.from(consolidatedMap.values());
-    const inStockProducts = allConsolidatedProducts.filter((p) => (p.stockCount ?? 0) > 0);
+    const inStockProducts = allConsolidatedProducts.filter(
+      (p) => (p.stockCount ?? 0) > 0 || isAlwaysVisibleCatalogItem(p)
+    );
     const visibleProducts = filterVisibleProducts(inStockProducts);
     let finalProducts = unifyProductsByColor(applyBlingImageOverrides(visibleProducts))
       .sort((a, b) => Number(b.integration?.blingId || 0) - Number(a.integration?.blingId || 0))
       .map((p, idx) => ({
         ...p,
-        tag: (p.stockCount ?? 0) <= 3 ? 'POUCAS UNIDADES' : (idx < 16 ? 'NOVO DROP' : null),
+        tag: (p.stockCount ?? 0) <= 0 ? null : ((p.stockCount ?? 0) <= 3 ? 'POUCAS UNIDADES' : (idx < 16 ? 'NOVO DROP' : null)),
       }));
 
     if (finalProducts.length === 0 && !crawlCompletedCleanly) {
@@ -1777,7 +1793,7 @@ app.get('/api/orders/my-orders', async (req: Request, res: Response) => {
 });
 
 // Request Return / Exchange (Melhor Envio Reverse Logistics Integration)
-app.post('/api/orders/:id/return', (req: Request, res: Response) => {
+app.post('/api/orders/:id/return', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const {
@@ -1791,7 +1807,7 @@ app.post('/api/orders/:id/return', (req: Request, res: Response) => {
       details
     } = req.body;
 
-    const result = requestStoreOrderReturn({
+    const result = await requestStoreOrderReturn({
       orderId: id,
       orderNumber: orderNumber || `#${id}`,
       customerEmail: customerEmail || '',
