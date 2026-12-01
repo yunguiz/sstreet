@@ -1,6 +1,6 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
-import { syncBlingProdutosPageToFirestore, verifySyncSecret } from '../../lib/blingSyncProdutos';
-import { interceptBlingTokenBeforeSync } from '../../lib/blingToken';
+import { syncBlingProdutosPageToFirestore, verifySyncSecret } from '../../lib/blingSyncProdutos.js';
+import { interceptBlingTokenBeforeSync } from '../../lib/blingToken.js';
 
 function extractSecretFromReq(req: VercelRequest): string {
   const querySecret = typeof req.query.secret === 'string' ? req.query.secret : '';

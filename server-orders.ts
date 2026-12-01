@@ -1,5 +1,7 @@
 import fs from 'fs';
+import net from 'net';
 import path from 'path';
+import tls from 'tls';
 import { fetchFromBling, ensureBlingAuthorized, getBlingStoreId } from './server-bling.js';
 import { addOrderToMelhorEnvioCart } from './server-melhor-envio.js';
 import {
@@ -1788,7 +1790,491 @@ export async function trackStoreOrders(query: string): Promise<StoredOrder[]> {
   return results;
 }
 
-export function requestStoreOrderReturn(params: {
+function escapeHtml(value: string): string {
+  return String(value || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeHeaderValue(value: string): string {
+  return String(value || '').replace(/[\r\n]+/g, ' ').trim();
+}
+
+function isValidEmailAddress(email?: string): boolean {
+  if (!email) return false;
+  const clean = sanitizeHeaderValue(email);
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(clean) && clean.length <= 254;
+}
+
+function parseEmailAddressOnly(fromHeader: string): string {
+  const match = fromHeader.match(/<([^>]+)>/);
+  return sanitizeHeaderValue(match ? match[1] : fromHeader);
+}
+
+async function sendEmailViaSmtp(params: {
+  host: string;
+  port: number;
+  user: string;
+  pass: string;
+  from: string;
+  to: string;
+  replyTo?: string;
+  subject: string;
+  text: string;
+  html: string;
+}): Promise<boolean> {
+  const secure = process.env.SMTP_SECURE === 'true' || params.port === 465;
+  const timeoutMs = 10000;
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    let socket: net.Socket | tls.TLSSocket | null = null;
+    let buffer = '';
+    let waitingResolver: ((line: string) => void) | null = null;
+
+    const finish = (ok: boolean, reason?: string) => {
+      if (settled) return;
+      settled = true;
+      if (!ok && reason) {
+        console.warn('[Return Email][SMTP] Falha ao enviar e-mail:', reason);
+      }
+      try {
+        socket?.destroy();
+      } catch {
+        // ignore
+      }
+      resolve(ok);
+    };
+
+    const attachSocketListeners = (sock: net.Socket | tls.TLSSocket) => {
+      sock.setTimeout(timeoutMs);
+      sock.on('timeout', () => finish(false, 'SMTP timeout'));
+      sock.on('error', (err) => finish(false, err?.message || String(err)));
+      sock.on('data', (chunk) => {
+        buffer += chunk.toString('utf8');
+        const lines = buffer.split('\r\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) {
+          if (!line) continue;
+          // Multi-line SMTP responses have a hyphen after the 3-digit code (e.g. 250-...)
+          if (/^\d{3}\s/.test(line) && waitingResolver) {
+            const fn = waitingResolver;
+            waitingResolver = null;
+            fn(line);
+          }
+        }
+      });
+    };
+
+    const readResponse = (): Promise<string> =>
+      new Promise((res) => {
+        waitingResolver = res;
+      });
+
+    const sendCmd = async (cmd: string): Promise<string> => {
+      if (!socket) throw new Error('Socket SMTP não inicializado');
+      const wait = readResponse();
+      socket.write(`${cmd}\r\n`);
+      return wait;
+    };
+
+    const run = async () => {
+      try {
+        socket = secure
+          ? tls.connect({ host: params.host, port: params.port, servername: params.host })
+          : net.connect({ host: params.host, port: params.port });
+        attachSocketListeners(socket);
+
+        const greeting = await readResponse();
+        if (!greeting.startsWith('220')) {
+          return finish(false, `Greeting inesperado: ${greeting}`);
+        }
+
+        const ehloHost = 'streetstore.com.br';
+        const ehlo1 = await sendCmd(`EHLO ${ehloHost}`);
+        if (!ehlo1.startsWith('250')) {
+          return finish(false, `EHLO falhou: ${ehlo1}`);
+        }
+
+        if (!secure && params.port === 587) {
+          const startTlsRes = await sendCmd('STARTTLS');
+          if (!startTlsRes.startsWith('220')) {
+            return finish(false, `STARTTLS recusado: ${startTlsRes}`);
+          }
+          const plainSocket = socket;
+          plainSocket.removeAllListeners('data');
+          plainSocket.removeAllListeners('timeout');
+          plainSocket.removeAllListeners('error');
+          buffer = '';
+
+          socket = await new Promise<tls.TLSSocket>((resTls, rejTls) => {
+            const tlsSock = tls.connect(
+              { socket: plainSocket, servername: params.host },
+              () => resTls(tlsSock)
+            );
+            tlsSock.once('error', rejTls);
+          });
+          attachSocketListeners(socket);
+
+          const ehlo2 = await sendCmd(`EHLO ${ehloHost}`);
+          if (!ehlo2.startsWith('250')) {
+            return finish(false, `EHLO pós-STARTTLS falhou: ${ehlo2}`);
+          }
+        }
+
+        const authInit = await sendCmd('AUTH LOGIN');
+        if (!authInit.startsWith('334')) {
+          return finish(false, `AUTH LOGIN recusado: ${authInit}`);
+        }
+        const authUser = await sendCmd(Buffer.from(params.user, 'utf8').toString('base64'));
+        if (!authUser.startsWith('334')) {
+          return finish(false, `SMTP user recusado: ${authUser}`);
+        }
+        const authPass = await sendCmd(Buffer.from(params.pass, 'utf8').toString('base64'));
+        if (!authPass.startsWith('235')) {
+          return finish(false, `SMTP autenticação falhou: ${authPass}`);
+        }
+
+        const envelopeFrom = parseEmailAddressOnly(params.from);
+        const envelopeTo = parseEmailAddressOnly(params.to);
+
+        const mailFromRes = await sendCmd(`MAIL FROM:<${envelopeFrom}>`);
+        if (!mailFromRes.startsWith('250')) {
+          return finish(false, `MAIL FROM falhou: ${mailFromRes}`);
+        }
+        const rcptToRes = await sendCmd(`RCPT TO:<${envelopeTo}>`);
+        if (!rcptToRes.startsWith('250') && !rcptToRes.startsWith('251')) {
+          return finish(false, `RCPT TO falhou: ${rcptToRes}`);
+        }
+        const dataRes = await sendCmd('DATA');
+        if (!dataRes.startsWith('354')) {
+          return finish(false, `DATA recusado: ${dataRes}`);
+        }
+
+        const boundary = `----StreetStoreBoundary${Date.now()}`;
+        const encodedSubject = `=?UTF-8?B?${Buffer.from(sanitizeHeaderValue(params.subject), 'utf8').toString('base64')}?=`;
+        const headers = [
+          `From: ${sanitizeHeaderValue(params.from)}`,
+          `To: ${sanitizeHeaderValue(params.to)}`,
+          ...(params.replyTo && isValidEmailAddress(params.replyTo)
+            ? [`Reply-To: ${sanitizeHeaderValue(params.replyTo)}`]
+            : []),
+          `Subject: ${encodedSubject}`,
+          'MIME-Version: 1.0',
+          `Content-Type: multipart/alternative; boundary="${boundary}"`,
+        ];
+
+        const rawBody = [
+          ...headers,
+          '',
+          `--${boundary}`,
+          'Content-Type: text/plain; charset="UTF-8"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          Buffer.from(params.text, 'utf8').toString('base64').replace(/.{1,76}/g, '$&\r\n').trim(),
+          '',
+          `--${boundary}`,
+          'Content-Type: text/html; charset="UTF-8"',
+          'Content-Transfer-Encoding: base64',
+          '',
+          Buffer.from(params.html, 'utf8').toString('base64').replace(/.{1,76}/g, '$&\r\n').trim(),
+          '',
+          `--${boundary}--`,
+          '',
+        ].join('\r\n');
+
+        const dotStuffed = rawBody.replace(/(^|\r\n)\./g, '$1..');
+        const waitBody = readResponse();
+        socket.write(`${dotStuffed}\r\n.\r\n`);
+        const bodyRes = await waitBody;
+        if (!bodyRes.startsWith('250')) {
+          return finish(false, `Envio do corpo SMTP falhou: ${bodyRes}`);
+        }
+
+        await sendCmd('QUIT').catch(() => {});
+        return finish(true);
+      } catch (err: any) {
+        return finish(false, err?.message || String(err));
+      }
+    };
+
+    void run();
+  });
+}
+
+async function sendReturnNotificationEmail(params: {
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+  replyTo?: string;
+}): Promise<boolean> {
+  const cleanTo = sanitizeHeaderValue(params.to);
+  if (!isValidEmailAddress(cleanTo)) {
+    return false;
+  }
+
+  const cleanSubject = sanitizeHeaderValue(params.subject);
+  const cleanReplyTo =
+    params.replyTo && isValidEmailAddress(params.replyTo) ? sanitizeHeaderValue(params.replyTo) : undefined;
+
+  const resendApiKey = String(process.env.RESEND_API_KEY || '').trim();
+  if (resendApiKey) {
+    try {
+      const from =
+        sanitizeHeaderValue(
+          process.env.EMAIL_FROM ||
+            process.env.RESEND_FROM_EMAIL ||
+            'Street Store <onboarding@resend.dev>'
+        );
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const res = await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${resendApiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from,
+            to: [cleanTo],
+            subject: cleanSubject,
+            text: params.text,
+            html: params.html,
+            ...(cleanReplyTo ? { reply_to: cleanReplyTo } : {}),
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          const errBody = await res.text().catch(() => '');
+          console.warn(`[Return Email][Resend] HTTP ${res.status}: ${errBody.slice(0, 240)}`);
+          return false;
+        }
+        return true;
+      } finally {
+        clearTimeout(timeout);
+      }
+    } catch (err: any) {
+      console.warn('[Return Email][Resend] Aviso ao enviar e-mail:', err?.message || err);
+      return false;
+    }
+  }
+
+  const smtpHost = String(process.env.SMTP_HOST || '').trim();
+  const smtpUser = String(process.env.SMTP_USER || '').trim();
+  const smtpPass = String(process.env.SMTP_PASS || '').trim();
+  if (smtpHost && smtpUser && smtpPass) {
+    const smtpPort = Number(process.env.SMTP_PORT || 587) || 587;
+    const smtpFrom = sanitizeHeaderValue(
+      process.env.SMTP_FROM || process.env.EMAIL_FROM || `Street Store <${smtpUser}>`
+    );
+    return sendEmailViaSmtp({
+      host: smtpHost,
+      port: smtpPort,
+      user: smtpUser,
+      pass: smtpPass,
+      from: smtpFrom,
+      to: cleanTo,
+      replyTo: cleanReplyTo,
+      subject: cleanSubject,
+      text: params.text,
+      html: params.html,
+    });
+  }
+
+  console.info(
+    '[Return Email] Nenhum provedor de e-mail configurado (RESEND_API_KEY ou SMTP_HOST/SMTP_USER/SMTP_PASS); envio ignorado com segurança.'
+  );
+  return false;
+}
+
+async function findOrderForReturn(params: {
+  orderId: number | string;
+  orderNumber: string;
+}): Promise<{ order: StoredOrder | null; firestoreDocId?: string }> {
+  const rawId = String(params.orderId ?? '').trim();
+  const cleanDigitsId = rawId.replace(/^#/, '');
+  const numericId = /^\d+$/.test(cleanDigitsId) ? Number(cleanDigitsId) : NaN;
+  const rawOrderNumber = String(params.orderNumber || '').trim();
+  const normalizedNoHash = rawOrderNumber.replace(/^#/, '');
+  const normalizedWithHash = normalizedNoHash ? `#${normalizedNoHash}` : '';
+
+  const matchesLocal = (o: StoredOrder) => {
+    if (rawId && (String(o.orderId) === rawId || String(o.orderId) === cleanDigitsId)) return true;
+    if (rawId && (String(o.paymentId) === rawId || String(o.pendingPaymentId || '') === rawId)) return true;
+    if (normalizedWithHash && (o.orderNumber === normalizedWithHash || o.orderNumber.replace(/^#/, '') === normalizedNoHash)) {
+      return true;
+    }
+    return false;
+  };
+
+  const localDb = loadOrdersDb();
+  const localMatch = localDb.orders.find(matchesLocal);
+  if (localMatch) {
+    return { order: localMatch };
+  }
+
+  if (hasFirebaseAdminEnv()) {
+    try {
+      const fsDb = getAdminFirestore();
+      const ordersCol = fsDb.collection('orders');
+
+      if (Number.isFinite(numericId) && numericId > 0) {
+        const byOrderId = await ordersCol.where('orderId', '==', numericId).limit(1).get();
+        if (!byOrderId.empty) {
+          return {
+            order: byOrderId.docs[0].data() as StoredOrder,
+            firestoreDocId: byOrderId.docs[0].id,
+          };
+        }
+      }
+
+      if (normalizedWithHash) {
+        const byOrderNumber = await ordersCol.where('orderNumber', '==', normalizedWithHash).limit(1).get();
+        if (!byOrderNumber.empty) {
+          return {
+            order: byOrderNumber.docs[0].data() as StoredOrder,
+            firestoreDocId: byOrderNumber.docs[0].id,
+          };
+        }
+      }
+
+      if (rawOrderNumber && rawOrderNumber !== normalizedWithHash) {
+        const byRawOrderNumber = await ordersCol.where('orderNumber', '==', rawOrderNumber).limit(1).get();
+        if (!byRawOrderNumber.empty) {
+          return {
+            order: byRawOrderNumber.docs[0].data() as StoredOrder,
+            firestoreDocId: byRawOrderNumber.docs[0].id,
+          };
+        }
+      }
+
+      if (rawId) {
+        const directDoc = await ordersCol.doc(sanitizeOrderDocId(rawId)).get();
+        if (directDoc.exists) {
+          return {
+            order: directDoc.data() as StoredOrder,
+            firestoreDocId: directDoc.id,
+          };
+        }
+
+        const byPaymentId = await ordersCol.where('paymentId', '==', rawId).limit(1).get();
+        if (!byPaymentId.empty) {
+          return {
+            order: byPaymentId.docs[0].data() as StoredOrder,
+            firestoreDocId: byPaymentId.docs[0].id,
+          };
+        }
+
+        const byPendingId = await ordersCol.where('pendingPaymentId', '==', rawId).limit(1).get();
+        if (!byPendingId.empty) {
+          return {
+            order: byPendingId.docs[0].data() as StoredOrder,
+            firestoreDocId: byPendingId.docs[0].id,
+          };
+        }
+      }
+    } catch (err) {
+      console.warn('[Orders Return] Aviso ao consultar pedido no Firestore:', err);
+    }
+  }
+
+  return { order: null };
+}
+
+async function appendReturnNoteToBlingOrder(
+  blingOrderId: number,
+  protocol: string,
+  noteLine: string
+): Promise<boolean> {
+  if (!Number.isFinite(blingOrderId) || blingOrderId <= 0) {
+    return false;
+  }
+
+  try {
+    if (!(await ensureBlingAuthorized())) {
+      console.warn('[Orders Return][Bling] OAuth Bling não autorizado; observação de devolução não enviada.');
+      return false;
+    }
+
+    const currentRes = await fetchFromBling(`/pedidos/vendas/${blingOrderId}`, {
+      bypassCache: true,
+    });
+    const currentOrder = currentRes?.data;
+    if (!currentOrder || typeof currentOrder !== 'object') {
+      console.warn(`[Orders Return][Bling] Pedido ${blingOrderId} não retornou dados completos no Bling.`);
+      return false;
+    }
+
+    const prevObs = String(currentOrder.observacoes || '').trim();
+    const updatedObs = prevObs.includes(protocol)
+      ? prevObs
+      : prevObs
+        ? `${prevObs}\n${noteLine}`
+        : noteLine;
+
+    const contatoId = Number(currentOrder.contato?.id || 0);
+    const existingItems = Array.isArray(currentOrder.itens) ? currentOrder.itens : [];
+    if (contatoId <= 0 || existingItems.length === 0) {
+      console.warn(
+        `[Orders Return][Bling] Pedido ${blingOrderId} sem contato/itens completos para PUT seguro no Bling.`
+      );
+      return false;
+    }
+
+    const updatePayload: Record<string, any> = {
+      ...(currentOrder.numero ? { numero: currentOrder.numero } : {}),
+      ...(currentOrder.numeroLoja ? { numeroLoja: currentOrder.numeroLoja } : {}),
+      data: currentOrder.data || new Date().toISOString().slice(0, 10),
+      ...(currentOrder.dataSaida ? { dataSaida: currentOrder.dataSaida } : {}),
+      ...(currentOrder.dataPrevista ? { dataPrevista: currentOrder.dataPrevista } : {}),
+      contato: { id: contatoId },
+      ...(currentOrder.loja?.id ? { loja: { id: Number(currentOrder.loja.id) } } : {}),
+      ...(currentOrder.situacao?.id ? { situacao: { id: Number(currentOrder.situacao.id) } } : {}),
+      ...(currentOrder.vendedor?.id ? { vendedor: { id: Number(currentOrder.vendedor.id) } } : {}),
+      ...(currentOrder.desconto ? { desconto: currentOrder.desconto } : {}),
+      ...(currentOrder.outrasDespesas !== undefined ? { outrasDespesas: currentOrder.outrasDespesas } : {}),
+      ...(currentOrder.observacoesInternas ? { observacoesInternas: currentOrder.observacoesInternas } : {}),
+      ...(currentOrder.transporte ? { transporte: currentOrder.transporte } : {}),
+      ...(Array.isArray(currentOrder.parcelas) && currentOrder.parcelas.length > 0
+        ? { parcelas: currentOrder.parcelas }
+        : {}),
+      itens: existingItems.map((it: any) => ({
+        ...(it.codigo ? { codigo: it.codigo } : {}),
+        unidade: it.unidade || 'UN',
+        quantidade: Number(it.quantidade || 1),
+        valor: Number(it.valor || 0),
+        ...(it.desconto !== undefined ? { desconto: it.desconto } : {}),
+        descricao: it.descricao || 'Item do pedido',
+        ...(it.descricaoDetalhada ? { descricaoDetalhada: it.descricaoDetalhada } : {}),
+        ...(it.produto?.id ? { produto: { id: Number(it.produto.id) } } : {}),
+      })),
+      observacoes: updatedObs,
+    };
+
+    await fetchFromBling(`/pedidos/vendas/${blingOrderId}`, {
+      method: 'PUT',
+      body: JSON.stringify(updatePayload),
+    });
+
+    console.log(
+      `[Orders Return][Bling] Observação do protocolo ${protocol} registrada no pedido Bling ${blingOrderId}.`
+    );
+    return true;
+  } catch (err: any) {
+    console.warn(
+      `[Orders Return][Bling] Falha ao anexar observação de devolução no pedido Bling ${blingOrderId}:`,
+      err?.message || err
+    );
+    return false;
+  }
+}
+
+export async function requestStoreOrderReturn(params: {
   orderId: number | string;
   orderNumber: string;
   customerEmail: string;
@@ -1798,33 +2284,224 @@ export function requestStoreOrderReturn(params: {
   actionRequested: string;
   selectedItems: string[];
   details: string;
-}): { success: boolean; protocol: string; message: string } {
-  const protocol = `DEV-${String(params.orderNumber || params.orderId).replace(/\D/g, '').slice(-4) || 'ST'}-${Math.floor(1000 + Math.random() * 9000)}`;
+}): Promise<{
+  success: boolean;
+  protocol: string;
+  message: string;
+  blingUpdated?: boolean;
+  emailNotified?: boolean;
+}> {
+  const cleanOrderNumber = String(params.orderNumber || `#${params.orderId}`).trim().slice(0, 60);
+  const cleanReason = String(params.reason || 'Não informado').trim().slice(0, 300);
+  const cleanAction = String(params.actionRequested || 'Troca / Devolução').trim().slice(0, 200);
+  const cleanDetails = String(params.details || '').trim().slice(0, 2000);
+  const cleanSelectedItems = Array.isArray(params.selectedItems)
+    ? params.selectedItems
+        .map((item) => String(item || '').trim().slice(0, 200))
+        .filter(Boolean)
+        .slice(0, 30)
+    : [];
 
-  const db = loadOrdersDb();
-  const order = db.orders.find(
-    (o) => String(o.orderId) === String(params.orderId) || o.orderNumber === params.orderNumber
-  );
+  const protocol = `DEV-${cleanOrderNumber.replace(/\D/g, '').slice(-4) || 'ST'}-${Math.floor(1000 + Math.random() * 9000)}`;
+  const createdAt = new Date().toISOString();
 
   const reqEntry = {
     protocol,
-    reason: params.reason,
-    actionRequested: params.actionRequested,
-    selectedItems: params.selectedItems,
-    details: params.details,
-    createdAt: new Date().toISOString(),
+    reason: cleanReason,
+    actionRequested: cleanAction,
+    selectedItems: cleanSelectedItems,
+    details: cleanDetails,
+    createdAt,
   };
 
+  // 1. Resilient lookup (local DB first, then Firestore orders by orderId, orderNumber, paymentId or pendingPaymentId)
+  const { order, firestoreDocId } = await findOrderForReturn({
+    orderId: params.orderId,
+    orderNumber: cleanOrderNumber,
+  });
+
   if (order) {
-    if (!Array.isArray(order.returnRequests)) order.returnRequests = [];
+    if (!Array.isArray(order.returnRequests)) {
+      order.returnRequests = [];
+    }
     order.returnRequests.push(reqEntry);
-    saveOrdersDb(db);
-    saveOrderToFirestore(order).catch(() => {});
+    upsertOrderInLocalDb(order);
+
+    try {
+      await saveOrderToFirestore(order);
+      if (hasFirebaseAdminEnv() && firestoreDocId) {
+        const canonicalDocId = sanitizeOrderDocId(order.paymentId || order.orderId);
+        if (firestoreDocId !== canonicalDocId) {
+          const fsDb = getAdminFirestore();
+          await fsDb
+            .collection('orders')
+            .doc(firestoreDocId)
+            .set({ returnRequests: JSON.parse(JSON.stringify(order.returnRequests)) }, { merge: true });
+        }
+      }
+    } catch (fsErr) {
+      console.warn('[Orders Return] Aviso ao persistir returnRequests no Firestore:', fsErr);
+    }
+  } else if (hasFirebaseAdminEnv()) {
+    // Fallback backup record so requests for legacy/external orders are still persisted durably
+    try {
+      const fsDb = getAdminFirestore();
+      await fsDb.collection('return_requests').doc(protocol).set({
+        ...reqEntry,
+        orderId: String(params.orderId ?? ''),
+        orderNumber: cleanOrderNumber,
+        customerEmail: sanitizeHeaderValue(params.customerEmail || ''),
+        customerName: sanitizeHeaderValue(params.customerName || ''),
+        customerPhone: sanitizeHeaderValue(params.customerPhone || ''),
+      });
+    } catch (fsBackupErr) {
+      console.warn('[Orders Return] Aviso ao gravar backup em return_requests:', fsBackupErr);
+    }
+  }
+
+  const resolvedOrderNumber = order?.orderNumber || cleanOrderNumber;
+  const resolvedCustomerName =
+    String(params.customerName || order?.customer?.name || 'Cliente Street Store').trim().slice(0, 140);
+  const resolvedCustomerEmail = sanitizeHeaderValue(
+    params.customerEmail || order?.customer?.email || ''
+  );
+  const resolvedCustomerPhone = sanitizeHeaderValue(
+    params.customerPhone || order?.customer?.phone || ''
+  );
+
+  // 2. Append return/exchange observation in Bling ERP (non-blocking if Bling fails)
+  let blingUpdated = false;
+  if (order?.blingOrderId && Number(order.blingOrderId) > 0) {
+    const itemsText = cleanSelectedItems.length > 0 ? cleanSelectedItems.join(', ') : 'Todos / Não especificado';
+    const noteLine = `[TROCA/DEVOLUÇÃO ${protocol}] Pedido ${resolvedOrderNumber} | Ação: ${cleanAction} | Motivo: ${cleanReason} | Itens: ${itemsText}${cleanDetails ? ` | Detalhes: ${cleanDetails}` : ''} (${createdAt.slice(0, 16).replace('T', ' ')} UTC)`;
+    blingUpdated = await appendReturnNoteToBlingOrder(
+      Number(order.blingOrderId),
+      protocol,
+      noteLine
+    );
+  }
+
+  // 3. Automatic e-mail alerts (store team + customer confirmation), isolated in try/catch
+  let emailNotified = false;
+  try {
+    const storeReturnEmail = sanitizeHeaderValue(
+      process.env.STORE_RETURNS_EMAIL || process.env.STORE_ADMIN_EMAIL || 'streetstore364@gmail.com'
+    );
+    const itemsListText =
+      cleanSelectedItems.length > 0
+        ? cleanSelectedItems.map((it) => `- ${it}`).join('\n')
+        : '- Não especificado';
+    const itemsListHtml =
+      cleanSelectedItems.length > 0
+        ? cleanSelectedItems.map((it) => `<li>${escapeHtml(it)}</li>`).join('')
+        : '<li>Não especificado</li>';
+
+    const storeText = [
+      `Nova solicitação de troca/devolução registrada na Street Store`,
+      ``,
+      `Protocolo: ${protocol}`,
+      `Pedido: ${resolvedOrderNumber}${order?.blingOrderId ? ` (Bling ID: ${order.blingOrderId})` : ''}`,
+      `Data/Hora: ${createdAt}`,
+      ``,
+      `Cliente: ${resolvedCustomerName}`,
+      `E-mail: ${resolvedCustomerEmail || 'Não informado'}`,
+      `Telefone/WhatsApp: ${resolvedCustomerPhone || 'Não informado'}`,
+      ``,
+      `Ação solicitada: ${cleanAction}`,
+      `Motivo: ${cleanReason}`,
+      `Itens selecionados:`,
+      itemsListText,
+      ``,
+      `Detalhes informados:`,
+      cleanDetails || 'Sem observações adicionais.',
+    ].join('\n');
+
+    const storeHtml = `
+      <div style="font-family:Arial,sans-serif;color:#111;line-height:1.5;max-width:600px;">
+        <h2 style="margin:0 0 12px;color:#E50914;">Nova Solicitação de Troca / Devolução</h2>
+        <p><strong>Protocolo:</strong> ${escapeHtml(protocol)}<br/>
+        <strong>Pedido:</strong> ${escapeHtml(resolvedOrderNumber)}${order?.blingOrderId ? ` (Bling ID: ${escapeHtml(String(order.blingOrderId))})` : ''}<br/>
+        <strong>Data:</strong> ${escapeHtml(createdAt)}</p>
+        <hr style="border:none;border-top:1px solid #e5e7eb;margin:16px 0;" />
+        <p><strong>Cliente:</strong> ${escapeHtml(resolvedCustomerName)}<br/>
+        <strong>E-mail:</strong> ${escapeHtml(resolvedCustomerEmail || 'Não informado')}<br/>
+        <strong>Telefone/WhatsApp:</strong> ${escapeHtml(resolvedCustomerPhone || 'Não informado')}</p>
+        <p><strong>Ação solicitada:</strong> ${escapeHtml(cleanAction)}<br/>
+        <strong>Motivo:</strong> ${escapeHtml(cleanReason)}</p>
+        <p><strong>Itens selecionados:</strong></p>
+        <ul>${itemsListHtml}</ul>
+        <p><strong>Detalhes:</strong><br/>${escapeHtml(cleanDetails || 'Sem observações adicionais.').replace(/\n/g, '<br/>')}</p>
+      </div>
+    `;
+
+    const emailJobs: Array<Promise<boolean>> = [
+      sendReturnNotificationEmail({
+        to: storeReturnEmail,
+        replyTo: resolvedCustomerEmail || undefined,
+        subject: `[Street Store] Troca/Devolução ${protocol} — Pedido ${resolvedOrderNumber}`,
+        text: storeText,
+        html: storeHtml,
+      }),
+    ];
+
+    if (isValidEmailAddress(resolvedCustomerEmail)) {
+      const customerText = [
+        `Olá, ${resolvedCustomerName}!`,
+        ``,
+        `Recebemos a sua solicitação de troca/devolução na Street Store.`,
+        ``,
+        `Protocolo: ${protocol}`,
+        `Pedido: ${resolvedOrderNumber}`,
+        `Ação solicitada: ${cleanAction}`,
+        `Motivo: ${cleanReason}`,
+        `Itens selecionados:`,
+        itemsListText,
+        ``,
+        `Nossa equipe analisará a sua solicitação e retornará em até 1 dia útil (24h úteis) por e-mail ou WhatsApp com as instruções de postagem/atendimento.`,
+        ``,
+        `Guarde o protocolo ${protocol} para acompanhamento.`,
+        `Equipe Street Store`,
+      ].join('\n');
+
+      const customerHtml = `
+        <div style="font-family:Arial,sans-serif;color:#111;line-height:1.5;max-width:600px;">
+          <h2 style="margin:0 0 12px;color:#E50914;">Solicitação Recebida — Street Store</h2>
+          <p>Olá, <strong>${escapeHtml(resolvedCustomerName)}</strong>!</p>
+          <p>Recebemos a sua solicitação de troca/devolução referente ao pedido <strong>${escapeHtml(resolvedOrderNumber)}</strong>.</p>
+          <div style="background:#f9fafb;border:1px solid #e5e7eb;border-radius:8px;padding:12px 16px;margin:16px 0;">
+            <p style="margin:0 0 6px;"><strong>Protocolo:</strong> ${escapeHtml(protocol)}</p>
+            <p style="margin:0 0 6px;"><strong>Ação solicitada:</strong> ${escapeHtml(cleanAction)}</p>
+            <p style="margin:0;"><strong>Motivo:</strong> ${escapeHtml(cleanReason)}</p>
+          </div>
+          <p><strong>Itens selecionados:</strong></p>
+          <ul>${itemsListHtml}</ul>
+          <p>Nossa equipe analisará seu pedido e entrará em contato em até <strong>24 horas úteis</strong> com as próximas orientações.</p>
+          <p style="color:#52525b;font-size:13px;">Guarde o número do protocolo <strong>${escapeHtml(protocol)}</strong> para acompanhamento.<br/>Equipe Street Store</p>
+        </div>
+      `;
+
+      emailJobs.push(
+        sendReturnNotificationEmail({
+          to: resolvedCustomerEmail,
+          replyTo: storeReturnEmail,
+          subject: `Recebemos sua solicitação ${protocol} — Pedido ${resolvedOrderNumber} | Street Store`,
+          text: customerText,
+          html: customerHtml,
+        })
+      );
+    }
+
+    const emailResults = await Promise.allSettled(emailJobs);
+    emailNotified = emailResults.some((r) => r.status === 'fulfilled' && r.value === true);
+  } catch (emailErr: any) {
+    console.warn('[Orders Return] Aviso no disparo de e-mails de devolução:', emailErr?.message || emailErr);
   }
 
   return {
     success: true,
     protocol,
     message: 'Solicitação de devolução registrada com sucesso pela equipe Street Store.',
+    blingUpdated,
+    emailNotified,
   };
 }

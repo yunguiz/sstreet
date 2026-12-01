@@ -62,7 +62,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const startPage = Math.max(1, parseInt(startPageRaw, 10) || 1);
       const hop = Math.max(0, parseInt(String(req.query.hop || '0'), 10) || 0);
       const maxMsRaw = typeof req.query.maxMs === 'string' ? parseInt(req.query.maxMs, 10) : 0;
-      const shouldEnrich = req.query.enrich === 'true';
+      const shouldEnrich = req.query.enrich !== 'false';
 
       const result = await syncAllBlingProdutosToFirestore({
         startPage,
