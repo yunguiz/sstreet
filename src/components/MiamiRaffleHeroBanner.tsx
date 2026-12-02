@@ -77,7 +77,7 @@ export function MiamiRaffleHeroBanner({ onOpenRafflePage }: MiamiRaffleHeroBanne
                 <span className="text-[#FF8E53] font-bold uppercase tracking-wider">Sorteio Oficial</span>
                 <span aria-hidden="true" className="text-zinc-600">·</span>
                 <span aria-hidden="true" className="text-zinc-600">·</span>
-                <span>A partir de R$ 150,00</span>
+                <span>A partir de qualquer valor</span>
               </div>
 
               <h2 className="text-3xl sm:text-4xl lg:text-5xl font-bebas tracking-wide uppercase leading-[0.98] text-white max-w-2xl text-balance">
@@ -89,7 +89,7 @@ export function MiamiRaffleHeroBanner({ onOpenRafflePage }: MiamiRaffleHeroBanne
               </h2>
 
               <p className="text-sm sm:text-[15px] text-zinc-300 max-w-xl leading-relaxed">
-                Cada pedido a partir de <strong className="text-white font-semibold">R$ 150,00</strong> gera
+                Cada pedido a partir de <strong className="text-white font-semibold">qualquer valor</strong> gera
                 automaticamente seu bilhete exclusivo. Clima Vice direto para o seu setup.
               </p>
 

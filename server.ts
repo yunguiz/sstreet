@@ -3275,7 +3275,7 @@ async function processPs5RaffleEntry(params: {
       return null;
     }
     const total = Number(params.orderTotal || 0);
-    if (total < 150) {
+    if (total < 8) {
       return null;
     }
     if (!hasFirebaseAdminEnv()) {
@@ -3639,12 +3639,12 @@ app.post('/api/raffle/ps5/admin/manual-entry', async (req: Request, res: Respons
       });
     }
 
-    if (numericTotal < 150) {
+    if (numericTotal < 8) {
       return res.status(400).json({
         success: false,
         orderId: orderRes.id,
         orderNumber: orderRes.number,
-        error: 'Pedido registrado, mas valor total é inferior a R$ 150,00 (não elegível ao sorteio do PS5).'
+        error: 'Pedido registrado, mas valor total é inferior a R$ 8,00 (não elegível ao sorteio do PS5).'
       });
     }
 
