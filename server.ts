@@ -3249,52 +3249,38 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
       blingOrderId = finalized.blingOrderId;
       blingSyncStatus = finalized.blingSyncStatus;
       raffleTicketCode = finalized.raffleTicketCode;
-    } else if (
-      paymentResult.status === 'pending' ||
-      paymentResult.status === 'in_process' ||
-      paymentResult.status === 'authorized'
-    ) {
-      const mpPaymentIdStr = String(paymentResult.id);
-      const createdAtMs = Date.now();
-      await savePendingPaymentContext(mpPaymentIdStr, {
-        id: mpPaymentIdStr,
-        mpPaymentId: mpPaymentIdStr,
-        userId: resolvedUserId,
-        amount: parseFloat(Number(paymentResult.transaction_amount ?? transactionAmount).toFixed(2)),
-        status: 'pending',
-        statusDetail: String(paymentResult.status_detail || paymentResult.status),
-        createdAt: createdAtMs,
-        payer: cardContextPayload,
-        items: items || [],
-        shippingAddress,
-        shippingServiceId,
-        shippingCarrier,
-        paymentMethod: formattedCardMethod,
+
+      return res.json({
+        success: true,
+        paymentId: paymentResult.id,
+        status: paymentResult.status,
+        statusDetail: paymentResult.status_detail,
+        amount: paymentResult.transaction_amount,
+        installments: paymentResult.installments,
+        paymentMethodId: paymentResult.payment_method_id,
+        paymentTypeId: paymentResult.payment_type_id,
+        dateApproved: paymentResult.date_approved,
+        orderNumber,
+        orderId,
+        blingOrderId,
+        blingSyncStatus,
+        raffleTicketCode,
       });
     }
 
-    return res.json({
-      success: true,
+    return res.status(400).json({
+      success: false,
       paymentId: paymentResult.id,
-      status: paymentResult.status,
-      statusDetail: paymentResult.status_detail,
-      amount: paymentResult.transaction_amount,
-      installments: paymentResult.installments,
-      paymentMethodId: paymentResult.payment_method_id,
-      paymentTypeId: paymentResult.payment_type_id,
-      dateApproved: paymentResult.date_approved,
-      orderNumber,
-      orderId,
-      blingOrderId,
-      blingSyncStatus,
-      raffleTicketCode
+      status: 'rejected',
+      statusDetail: String(paymentResult.status_detail || paymentResult.status || 'not_approved'),
+      error:
+        'Pagamento não aprovado na hora. Verifique o cartão, tente outro cartão de crédito ou pague via Pix com 5% de desconto.',
     });
-    
   } catch (error: any) {
     console.error('Error processing transparent card payment:', error);
     return res.status(500).json({
       success: false,
-      error: error.message || 'Erro interno ao processar pagamento com cartão'
+      error: error.message || 'Erro interno ao processar pagamento com cartão',
     });
   }
 });
