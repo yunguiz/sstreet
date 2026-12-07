@@ -215,12 +215,25 @@ export function OrderTrackingModal({
         res.success && Array.isArray(res.orders)
           ? res.orders.filter((o) => isOrderActiveForDisplay(o, now))
           : [];
-      if (activeOrders.length > 0) {
-        setOrders(activeOrders);
+
+      const filteredOrders = currentUser
+        ? activeOrders.filter((o) => {
+            const sameUid = Boolean(currentUser.uid && (o as any).userId === currentUser.uid);
+            const sameEmail = Boolean(
+              currentUser.email &&
+                o.customer?.email &&
+                o.customer.email.trim().toLowerCase() === currentUser.email.trim().toLowerCase()
+            );
+            return sameUid || sameEmail;
+          })
+        : activeOrders;
+
+      if (filteredOrders.length > 0) {
+        setOrders(filteredOrders);
       } else {
         setOrders([]);
         setErrorMessage(
-          'Nenhum pedido encontrado com esses dados. Verifique o número do pedido (ex: #1001), e-mail ou CPF usado na compra.'
+          'Nenhum pedido desta conta foi encontrado com esses dados. Verifique o número do pedido, e-mail ou CPF da sua conta.'
         );
       }
     } catch {
