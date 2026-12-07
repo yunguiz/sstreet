@@ -199,14 +199,21 @@ export function CartDrawer({
   const [pixCopied, setPixCopied] = useState(false);
   const [pixRemainingSec, setPixRemainingSec] = useState<number>(15 * 60);
   const [paymentApproved, setPaymentApproved] = useState(false);
-  const [approvedPaymentDetails, setApprovedPaymentDetails] = useState<{
-    id?: string | number;
-    amount?: number;
-    method?: string;
-    orderNumber?: string;
-    customerEmail?: string;
-    raffleTicketCode?: string;
-  } | null>(null);
+const [approvedPaymentDetails, setApprovedPaymentDetails] = useState<{
+  id?: string | number;
+  amount?: number;
+  method?: string;
+  orderNumber?: string;
+  customerEmail?: string;
+  raffleTicketCode?: string;
+} | null>(null);
+
+const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
+  paymentId?: string | number;
+  amount?: number;
+  statusDetail?: string;
+  customerEmail?: string;
+} | null>(null);
 
   const pollIntervalRef = useRef<any>(null);
 
@@ -619,32 +626,49 @@ export function CartDrawer({
       });
 
       if (res.success && (res.status === 'approved' || res.statusDetail === 'accredited')) {
-        setPaymentApproved(true);
-        setApprovedPaymentDetails({
-          id: res.orderNumber || res.paymentId,
-          amount: total,
-          method: `Cartão de Crédito ${installments}x sem juros`,
-          orderNumber: res.orderNumber,
-          customerEmail: customerEmail,
-          raffleTicketCode: res.raffleTicketCode
-        });
-        window.dispatchEvent(new CustomEvent('streetstore:raffle-updated'));
-        window.dispatchEvent(new CustomEvent('streetstore:orders-updated'));
-        confetti({
-          particleCount: 130,
-          spread: 110,
-          origin: { y: 0.6 },
-          colors: ['#009EE3', '#E50914', '#00FF66', '#FFFFFF']
-        });
-      } else if (res.status === 'in_process' || res.status === 'pending') {
-        setPaymentApproved(true);
-        setApprovedPaymentDetails({
-          id: res.paymentId,
-          amount: total,
-          method: 'Cartão em Análise de Segurança',
-          customerEmail: customerEmail
-        });
-      } else {
+  let ticketCode = res.raffleTicketCode;
+
+  if (!ticketCode && res.paymentId) {
+    try {
+      const statusCheck = await getPaymentStatus(res.paymentId);
+      if (statusCheck?.raffleTicketCode) {
+        ticketCode = statusCheck.raffleTicketCode;
+      }
+    } catch {
+      // ignora falha secundária de consulta do bilhete
+    }
+  }
+
+  setReviewPaymentDetails(null);
+  setPaymentApproved(true);
+  setApprovedPaymentDetails({
+    id: res.orderNumber || res.paymentId,
+    amount: total,
+    method: `Cartão de Crédito ${installments}x sem juros`,
+    orderNumber: res.orderNumber,
+    customerEmail: customerEmail,
+    raffleTicketCode: ticketCode
+  });
+  window.dispatchEvent(new CustomEvent('streetstore:raffle-updated'));
+  window.dispatchEvent(new CustomEvent('streetstore:orders-updated'));
+  confetti({
+    particleCount: 130,
+    spread: 110,
+    origin: { y: 0.6 },
+    colors: ['#009EE3', '#E50914', '#00FF66', '#FFFFFF']
+  });
+} else if (res.status === 'in_process' || res.status === 'pending' || res.status === 'authorized') {
+  setPaymentApproved(false);
+  setApprovedPaymentDetails(null);
+  setReviewPaymentDetails({
+    paymentId: res.paymentId,
+    amount: total,
+    statusDetail: String(res.statusDetail || res.status),
+    customerEmail: customerEmail
+  });
+  window.dispatchEvent(new CustomEvent('streetstore:orders-updated'));
+} else {
+  // tradução de erro existente...
         // Human-friendly error translation
         let msg = res.error || 'Não foi possível processar o cartão no momento.';
         if (res.statusDetail === 'cc_rejected_bad_filled_security_code') {
@@ -1119,7 +1143,76 @@ export function CartDrawer({
                   </div>
                 </div>
               </div>
+            ) : reviewPaymentDetails ? (
+  <div className="py-8 text-center space-y-4">
+    <div className="w-16 h-16 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/40 flex items-center justify-center mx-auto">
+      <Clock className="w-8 h-8" />
+    </div>
 
+    <div>
+      <span className="inline-block px-3 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-xs font-bold mb-2">
+        PAGAMENTO EM ANÁLISE DE SEGURANÇA
+      </span>
+      <h3 className="text-xl font-black text-white uppercase font-oswald tracking-wide">
+        Transação #{reviewPaymentDetails.paymentId || 'PENDENTE'} em Análise
+      </h3>
+      <p className="text-xs text-zinc-300 mt-1.5 max-w-sm mx-auto leading-relaxed">
+        Seu cartão passou para verificação antifraude. O pedido e o bilhete do sorteio (se elegível) só são confirmados após a aprovação final. Atualizações serão enviadas para{' '}
+        <strong className="text-white underline">
+          {reviewPaymentDetails.customerEmail || customerEmail || 'seu e-mail'}
+        </strong>.
+      </p>
+    </div>
+
+    <div className="p-4 bg-zinc-950 border border-zinc-800 rounded-xl text-left space-y-2.5">
+      <div className="flex items-center justify-between text-xs text-zinc-400">
+        <span>Status do Pagamento:</span>
+        <span className="text-amber-300 font-bold">Em Análise</span>
+      </div>
+      <div className="flex items-center justify-between text-xs text-zinc-400">
+        <span>Valor Total:</span>
+        <span className="text-white font-bold font-oswald text-sm">
+          R$ {(reviewPaymentDetails.amount ?? total).toFixed(2).replace('.', ',')}
+        </span>
+      </div>
+      <div className="flex items-center justify-between text-xs text-zinc-400">
+        <span>Forma de Pagamento:</span>
+        <span className="text-zinc-200 font-semibold">Cartão em Análise de Segurança</span>
+      </div>
+    </div>
+
+    <div className="space-y-2 pt-2">
+      <button
+        type="button"
+        onClick={() => {
+          setReviewPaymentDetails(null);
+          setStep('cart');
+          onClearCart();
+          onClose();
+          if (onOpenTracking && reviewPaymentDetails.paymentId) {
+            onOpenTracking(String(reviewPaymentDetails.paymentId));
+          }
+        }}
+        className="w-full px-6 py-3.5 bg-zinc-800 hover:bg-zinc-700 text-white font-black text-xs rounded-xl uppercase tracking-wider cursor-pointer transition-all flex items-center justify-center gap-2"
+      >
+        <Truck className="w-4 h-4" />
+        <span>ACOMPANHAR STATUS DO PEDIDO</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => {
+          setReviewPaymentDetails(null);
+          setStep('cart');
+          onClearCart();
+          onClose();
+        }}
+        className="w-full px-6 py-3 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-white font-bold text-xs rounded-xl uppercase tracking-wider cursor-pointer transition-all"
+      >
+        Continuar Comprando
+      </button>
+    </div>
+  </div>
             // 3. EMPTY CART
             ) : items.length === 0 ? (
               <div className="py-20 text-center space-y-3">
