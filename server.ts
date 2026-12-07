@@ -3201,33 +3201,76 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
       });
     }
 
-    // Sync order on card approval & register in Bling ERP + PS5 Raffle if connected
+   const resolvedMethodId = String(paymentResult.payment_method_id || methodId || 'card').trim();
+    const resolvedPaymentType = String(paymentResult.payment_type_id || '').trim().toLowerCase();
+    const isDebitTransaction = resolvedPaymentType === 'debit_card' || resolvedMethodId.includes('debit');
+    const formattedCardMethod = isDebitTransaction
+      ? `Cartão de Débito ${Number(installments) || 1}x (${resolvedMethodId})`
+      : `Cartão de Crédito ${Number(installments) || 1}x (${resolvedMethodId})`;
+
     let orderNumber: string | undefined = undefined;
     let orderId: number | undefined = undefined;
+    let blingOrderId: number | undefined = undefined;
+    let blingSyncStatus: string | undefined = undefined;
     let raffleTicketCode: string | undefined = undefined;
 
+    const cardContextPayload = {
+      ...(resolvedUserId ? { uid: resolvedUserId } : {}),
+      name: fullName,
+      email,
+      phone: payer?.phone,
+      cpf: cleanCpf,
+    };
+    if (isDebitTransaction) {
+      return res.status(400).json({
+        success: false,
+        status: 'rejected',
+        statusDetail: 'debit_not_allowed',
+        error: 'Esta opção aceita apenas cartão de crédito. Utilize um cartão de crédito ou Pix.'
+      });
+    }
     if (paymentResult.status === 'approved') {
       const finalized = await finalizeApprovedPayment({
         canonicalPaymentId: paymentResult.id,
         userId: resolvedUserId,
-        amount: parseFloat(Number(transactionAmount).toFixed(2)),
-        paymentMethod: `Cartão de Crédito ${installments}x (${methodId})`,
+        contextKeys: [paymentResult.id],
+        amount: parseFloat(Number(paymentResult.transaction_amount ?? transactionAmount).toFixed(2)),
+        paymentMethod: formattedCardMethod,
         dateApproved: paymentResult.date_approved,
-        payer: {
-          ...(resolvedUserId ? { uid: resolvedUserId } : {}),
-          name: fullName,
-          email,
-          phone: payer?.phone,
-          cpf: cleanCpf,
-        },
+        payer: cardContextPayload,
         items: items || [],
         shippingAddress,
         shippingServiceId,
         shippingCarrier,
       });
+
       orderNumber = finalized.orderNumber;
       orderId = finalized.orderId;
+      blingOrderId = finalized.blingOrderId;
+      blingSyncStatus = finalized.blingSyncStatus;
       raffleTicketCode = finalized.raffleTicketCode;
+    } else if (
+      paymentResult.status === 'pending' ||
+      paymentResult.status === 'in_process' ||
+      paymentResult.status === 'authorized'
+    ) {
+      const mpPaymentIdStr = String(paymentResult.id);
+      const createdAtMs = Date.now();
+      await savePendingPaymentContext(mpPaymentIdStr, {
+        id: mpPaymentIdStr,
+        mpPaymentId: mpPaymentIdStr,
+        userId: resolvedUserId,
+        amount: parseFloat(Number(paymentResult.transaction_amount ?? transactionAmount).toFixed(2)),
+        status: 'pending',
+        statusDetail: String(paymentResult.status_detail || paymentResult.status),
+        createdAt: createdAtMs,
+        payer: cardContextPayload,
+        items: items || [],
+        shippingAddress,
+        shippingServiceId,
+        shippingCarrier,
+        paymentMethod: formattedCardMethod,
+      });
     }
 
     return res.json({
@@ -3238,12 +3281,15 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
       amount: paymentResult.transaction_amount,
       installments: paymentResult.installments,
       paymentMethodId: paymentResult.payment_method_id,
+      paymentTypeId: paymentResult.payment_type_id,
       dateApproved: paymentResult.date_approved,
       orderNumber,
       orderId,
+      blingOrderId,
+      blingSyncStatus,
       raffleTicketCode
     });
-
+    
   } catch (error: any) {
     console.error('Error processing transparent card payment:', error);
     return res.status(500).json({
