@@ -567,17 +567,19 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
           ? `${selectedShippingOption.company.name} ${selectedShippingOption.name}`
           : 'Melhor Envio';
 
-      const res = await processTransparentCardPayment({
+     const res = await processTransparentCardPayment({
         userId: currentUser?.uid,
         token: cardTokenId,
-        cardData: !cardTokenId ? {
-          cardNumber: cleanNum,
-          cardholderName: cardholderName.toUpperCase().trim(),
-          expirationMonth: expParts[0],
-          expirationYear: expParts[1],
-          securityCode: cardCvv,
-          cpf: cleanCpf
-        } : undefined,
+        cardData: !cardTokenId
+          ? {
+              cardNumber: cleanNum,
+              cardholderName: cardholderName.toUpperCase().trim(),
+              expirationMonth: expParts[0],
+              expirationYear: expParts[1],
+              securityCode: cardCvv,
+              cpf: cleanCpf,
+            }
+          : undefined,
         transactionAmount: total,
         installments,
         paymentMethodId: brand !== 'unknown' ? brand : 'visa',
@@ -586,7 +588,7 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
           name: customerName || cardholderName,
           email: customerEmail,
           cpf: cleanCpf,
-          phone: customerPhone
+          phone: customerPhone,
         },
         items: items.map((it) => {
           const matchedVariant =
@@ -609,67 +611,76 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
             selectedSize: it.selectedSize,
             selectedColor: it.selectedColor,
             variantId: matchedVariant?.id,
-            image: it.product.images?.[0]
+            image: it.product.images?.[0],
           };
         }),
-        shippingAddress: !isPickup ? {
-          street: shippingAddress.street.trim(),
-          number: shippingAddress.number.trim(),
-          complement: shippingAddress.complement.trim(),
-          neighborhood: shippingAddress.neighborhood.trim(),
-          city: shippingAddress.city.trim(),
-          state: shippingAddress.state.trim().toUpperCase(),
-          zip: cleanCep
-        } : undefined,
+        shippingAddress: !isPickup
+          ? {
+              street: shippingAddress.street.trim(),
+              number: shippingAddress.number.trim(),
+              complement: shippingAddress.complement.trim(),
+              neighborhood: shippingAddress.neighborhood.trim(),
+              city: shippingAddress.city.trim(),
+              state: shippingAddress.state.trim().toUpperCase(),
+              zip: cleanCep,
+            }
+          : undefined,
         shippingServiceId: !isPickup ? selectedShippingOption?.id : undefined,
-        shippingCarrier: resolvedCarrier
+        shippingCarrier: resolvedCarrier,
       });
 
       if (res.success && (res.status === 'approved' || res.statusDetail === 'accredited')) {
-  let ticketCode = res.raffleTicketCode;
+        let ticketCode = res.raffleTicketCode;
 
-  if (!ticketCode && res.paymentId) {
-    try {
-      const statusCheck = await getPaymentStatus(res.paymentId);
-      if (statusCheck?.raffleTicketCode) {
-        ticketCode = statusCheck.raffleTicketCode;
-      }
-    } catch {
-      // ignora falha secundária de consulta do bilhete
-    }
-  }
+        if (!ticketCode && res.paymentId) {
+          try {
+            const statusCheck = await getPaymentStatus(res.paymentId);
+            if (statusCheck?.raffleTicketCode) {
+              ticketCode = statusCheck.raffleTicketCode;
+            }
+          } catch {
+            // ignora falha secundária de consulta do bilhete
+          }
+        }
 
-  setReviewPaymentDetails(null);
-  setPaymentApproved(true);
-  setApprovedPaymentDetails({
-    id: res.orderNumber || res.paymentId,
-    amount: total,
-    method: `Cartão de Crédito ${installments}x sem juros`,
-    orderNumber: res.orderNumber,
-    customerEmail: customerEmail,
-    raffleTicketCode: ticketCode
-  });
-  window.dispatchEvent(new CustomEvent('streetstore:raffle-updated'));
-  window.dispatchEvent(new CustomEvent('streetstore:orders-updated'));
-  confetti({
-    particleCount: 130,
-    spread: 110,
-    origin: { y: 0.6 },
-    colors: ['#009EE3', '#E50914', '#00FF66', '#FFFFFF']
-  });
-} else if (res.status === 'in_process' || res.status === 'pending' || res.status === 'authorized') {
-  setPaymentApproved(false);
-  setApprovedPaymentDetails(null);
-  setReviewPaymentDetails({
-    paymentId: res.paymentId,
-    amount: total,
-    statusDetail: String(res.statusDetail || res.status),
-    customerEmail: customerEmail
-  });
-  window.dispatchEvent(new CustomEvent('streetstore:orders-updated'));
-} else {
-  // tradução de erro existente...
-        // Human-friendly error translation
+        setErrorMessage(null);
+        setReviewPaymentDetails(null);
+        setPaymentApproved(true);
+        setApprovedPaymentDetails({
+          id: res.orderNumber || res.paymentId,
+          amount: total,
+          method: `Cartão de Crédito ${installments}x sem juros`,
+          orderNumber: res.orderNumber,
+          customerEmail: customerEmail,
+          raffleTicketCode: ticketCode,
+        });
+        window.dispatchEvent(new CustomEvent('streetstore:raffle-updated'));
+        window.dispatchEvent(new CustomEvent('streetstore:orders-updated'));
+        confetti({
+          particleCount: 130,
+          spread: 110,
+          origin: { y: 0.6 },
+          colors: ['#009EE3', '#E50914', '#00FF66', '#FFFFFF'],
+        });
+      } else if (
+        res.status === 'in_process' ||
+        res.status === 'pending' ||
+        res.status === 'authorized'
+      ) {
+        setErrorMessage(null);
+        setPaymentApproved(false);
+        setApprovedPaymentDetails(null);
+        setReviewPaymentDetails({
+          paymentId: res.paymentId,
+          amount: total,
+          statusDetail: String(res.statusDetail || res.status),
+          customerEmail: customerEmail,
+        });
+        window.dispatchEvent(new CustomEvent('streetstore:orders-updated'));
+      } else {
+        setPaymentApproved(false);
+        setReviewPaymentDetails(null);
+
         let msg = res.error || 'Não foi possível processar o cartão no momento.';
         if (res.statusDetail === 'cc_rejected_bad_filled_security_code') {
           msg = 'Código de segurança (CVV) inválido. Verifique os 3 dígitos no verso.';
@@ -680,17 +691,19 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
         } else if (res.statusDetail === 'cc_rejected_call_for_authorize') {
           msg = 'Ligue para a operadora do seu cartão para autorizar a transação.';
         } else if (res.statusDetail === 'cc_rejected_high_risk') {
-          msg = 'Transação recusada pelo sistema antifraude do emissor. Experimente pagar via Pix com 5% de desconto imediato!';
+          msg =
+            'Transação recusada pelo sistema antifraude do emissor. Experimente pagar via Pix com 5% de desconto imediato!';
         }
         setErrorMessage(msg);
       }
     } catch (err: any) {
+      setPaymentApproved(false);
+      setReviewPaymentDetails(null);
       setErrorMessage(err.message || 'Erro de conexão com o gateway de pagamento.');
     } finally {
       setIsProcessing(false);
     }
   };
-
   // Generate Transparent Pix directly in drawer (100% in-app, ZERO redirects)
   const handleGeneratePix = async () => {
     setErrorMessage(null);

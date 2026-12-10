@@ -3064,20 +3064,30 @@ app.get('/api/mercadopago/payment-status/:id', async (req: Request, res: Respons
 // 5. Checkout Transparente com Cartão de Crédito
 app.post('/api/mercadopago/process-card', async (req: Request, res: Response) => {
   try {
-    const { 
-      token: clientToken, 
+    const {
+      token: clientToken,
       cardData,
-      transactionAmount, 
-      description, 
-      installments = 1, 
-      paymentMethodId, 
+      transactionAmount,
+      description,
+      installments = 1,
+      paymentMethodId,
       payer,
       userId,
       items,
       shippingAddress,
       shippingServiceId,
-      shippingCarrier
+      shippingCarrier,
     } = req.body;
+
+    const numericAmount = Number(transactionAmount);
+    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+      return res.status(400).json({
+        success: false,
+        status: 'rejected',
+        statusDetail: 'invalid_transaction_amount',
+        error: 'Valor da compra inválido para processamento no cartão.',
+      });
+    }
 
     const resolvedUserId = String(userId || payer?.uid || '').trim() || undefined;
     let cardToken = clientToken;
@@ -3087,47 +3097,54 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
     if (!mpAccessToken) {
       return res.status(500).json({
         success: false,
-        error: 'MERCADO_PAGO_ACCESS_TOKEN não configurado nas variáveis de ambiente.'
+        error: 'MERCADO_PAGO_ACCESS_TOKEN não configurado nas variáveis de ambiente.',
       });
     }
 
-    // Se o frontend enviou dados do cartão, tokenizar no Mercado Pago
     if (!cardToken && cardData) {
       if (!mpPublicKey) {
         return res.status(500).json({
           success: false,
-          error: 'MERCADO_PAGO_PUBLIC_KEY não configurada nas variáveis de ambiente.'
+          error: 'MERCADO_PAGO_PUBLIC_KEY não configurada nas variáveis de ambiente.',
         });
       }
-      const cleanCardNum = String(cardData.cardNumber).replace(/\D/g, '');
-      const expMonth = parseInt(String(cardData.expirationMonth), 10);
-      let expYear = String(cardData.expirationYear).trim();
+      const cleanCardNum = String(cardData.cardNumber || '').replace(/\D/g, '');
+      const expMonth = parseInt(String(cardData.expirationMonth || ''), 10);
+      let expYear = String(cardData.expirationYear || '').trim();
       if (expYear.length === 2) expYear = `20${expYear}`;
 
-      const tokenRes = await fetch(`${MERCADO_PAGO_API_BASE}/v1/card_tokens?public_key=${encodeURIComponent(mpPublicKey)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          card_number: cleanCardNum,
-          expiration_month: expMonth,
-          expiration_year: parseInt(expYear, 10),
-          security_code: String(cardData.securityCode).trim(),
-          cardholder: {
-            name: (cardData.cardholderName || payer?.name || 'CLIENTE STREET STORE').toUpperCase().trim(),
-            identification: {
-              type: 'CPF',
-              number: String(cardData.cpf || payer?.cpf || '19119119100').replace(/\D/g, '')
-            }
-          }
-        })
-      });
+      const tokenRes = await fetch(
+        `${MERCADO_PAGO_API_BASE}/v1/card_tokens?public_key=${encodeURIComponent(mpPublicKey)}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            card_number: cleanCardNum,
+            expiration_month: expMonth,
+            expiration_year: parseInt(expYear, 10),
+            security_code: String(cardData.securityCode || '').trim(),
+            cardholder: {
+              name: (cardData.cardholderName || payer?.name || 'CLIENTE STREET STORE')
+                .toUpperCase()
+                .trim(),
+              identification: {
+                type: 'CPF',
+                number: String(cardData.cpf || payer?.cpf || '19119119100').replace(/\D/g, ''),
+              },
+            },
+          }),
+        }
+      );
 
       const tokenJson = await tokenRes.json();
       if (!tokenRes.ok || !tokenJson.id) {
-        console.error('Mercado Pago token generation failed:', tokenJson);
+        console.error('[MP Card Token Error]', tokenJson);
         return res.status(400).json({
           success: false,
-          error: tokenJson.message || tokenJson.cause?.[0]?.description || 'Dados do cartão inválidos. Verifique número, validade e CVV.'
+          error:
+            tokenJson.message ||
+            tokenJson.cause?.[0]?.description ||
+            'Dados do cartão inválidos. Verifique número, validade e CVV.',
         });
       }
       cardToken = tokenJson.id;
@@ -3137,16 +3154,14 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
       return res.status(400).json({ success: false, error: 'Token do cartão não gerado' });
     }
 
-    const email = (payer?.email && payer.email.includes('@')) 
-      ? payer.email 
-      : 'streetstore364@gmail.com';
+    const email =
+      payer?.email && payer.email.includes('@') ? payer.email : 'streetstore364@gmail.com';
     const fullName = (payer?.name && payer.name.trim()) || 'Cliente Street Store';
     const nameParts = fullName.trim().split(' ');
     const firstName = nameParts[0] || 'Cliente';
     const lastName = nameParts.slice(1).join(' ') || 'Street';
     const cleanCpf = String(payer?.cpf || cardData?.cpf || '19119119100').replace(/\D/g, '');
 
-    // Identificar bandeira automaticamente se não enviada
     let methodId = paymentMethodId;
     if (!methodId && cardData?.cardNumber) {
       const firstDigit = String(cardData.cardNumber).replace(/\D/g, '').charAt(0);
@@ -3154,87 +3169,97 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
       if (firstDigit === '4') methodId = 'visa';
       else if (firstDigit === '5') methodId = 'master';
       else if (['34', '37'].includes(firstTwo)) methodId = 'amex';
-      else methodId = 'visa';
     }
 
-    const paymentPayload = {
+    const paymentPayload: Record<string, any> = {
       token: cardToken,
-      transaction_amount: parseFloat(Number(transactionAmount).toFixed(2)),
+      transaction_amount: parseFloat(numericAmount.toFixed(2)),
       description: description || 'Street Store - Pedido Streetwear Oficial',
       installments: Number(installments) || 1,
-      payment_method_id: methodId || 'visa',
       payer: {
         email,
         first_name: firstName,
         last_name: lastName,
         identification: {
           type: 'CPF',
-          number: cleanCpf
-        }
+          number: cleanCpf,
+        },
       },
       statement_descriptor: 'STREET STORE',
-      notification_url: resolveMercadoPagoNotificationUrl(req)
+      notification_url: resolveMercadoPagoNotificationUrl(req),
     };
+
+    if (methodId) {
+      paymentPayload.payment_method_id = methodId;
+    }
 
     const idempotencyKey = `card-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
 
     const mpRes = await fetch(`${MERCADO_PAGO_API_BASE}/v1/payments`, {
       method: 'POST',
       headers: {
-        'Authorization': `Bearer ${mpAccessToken}`,
+        Authorization: `Bearer ${mpAccessToken}`,
         'Content-Type': 'application/json',
-        'X-Idempotency-Key': idempotencyKey
+        'X-Idempotency-Key': idempotencyKey,
       },
-      body: JSON.stringify(paymentPayload)
+      body: JSON.stringify(paymentPayload),
     });
 
     const paymentResult = await mpRes.json();
 
     if (!mpRes.ok) {
-      console.error('Mercado Pago card payment failed:', paymentResult);
+      console.error('[MP Card API Error]', {
+        httpStatus: mpRes.status,
+        status: paymentResult.status,
+        statusDetail: paymentResult.status_detail,
+        cause: paymentResult.cause,
+      });
       return res.status(mpRes.status).json({
         success: false,
         status: paymentResult.status || 'rejected',
         statusDetail: paymentResult.status_detail,
-        error: paymentResult.message || paymentResult.cause?.[0]?.description || 'Erro ao processar cartão no Mercado Pago',
-        details: paymentResult
+        error:
+          paymentResult.message ||
+          paymentResult.cause?.[0]?.description ||
+          'Erro ao processar cartão no Mercado Pago',
+        details: paymentResult,
       });
     }
 
-   const resolvedMethodId = String(paymentResult.payment_method_id || methodId || 'card').trim();
+    const resolvedMethodId = String(paymentResult.payment_method_id || methodId || 'card').trim();
     const resolvedPaymentType = String(paymentResult.payment_type_id || '').trim().toLowerCase();
-    const isDebitTransaction = resolvedPaymentType === 'debit_card' || resolvedMethodId.includes('debit');
+    const isDebitTransaction =
+      resolvedPaymentType === 'debit_card' || resolvedMethodId.includes('debit');
     const formattedCardMethod = isDebitTransaction
       ? `Cartão de Débito ${Number(installments) || 1}x (${resolvedMethodId})`
       : `Cartão de Crédito ${Number(installments) || 1}x (${resolvedMethodId})`;
 
-    let orderNumber: string | undefined = undefined;
-    let orderId: number | undefined = undefined;
-    let blingOrderId: number | undefined = undefined;
-    let blingSyncStatus: string | undefined = undefined;
-    let raffleTicketCode: string | undefined = undefined;
-
-    const cardContextPayload = {
-      ...(resolvedUserId ? { uid: resolvedUserId } : {}),
-      name: fullName,
-      email,
-      phone: payer?.phone,
-      cpf: cleanCpf,
-    };
     if (isDebitTransaction) {
       return res.status(400).json({
         success: false,
         status: 'rejected',
         statusDetail: 'debit_not_allowed',
-        error: 'Esta opção aceita apenas cartão de crédito. Utilize um cartão de crédito ou Pix.'
+        error:
+          'Esta opção aceita apenas cartão de crédito. Utilize um cartão de crédito ou Pix.',
       });
     }
+
     if (paymentResult.status === 'approved') {
+      const cardContextPayload = {
+        ...(resolvedUserId ? { uid: resolvedUserId } : {}),
+        name: fullName,
+        email,
+        phone: payer?.phone,
+        cpf: cleanCpf,
+      };
+
       const finalized = await finalizeApprovedPayment({
         canonicalPaymentId: paymentResult.id,
         userId: resolvedUserId,
         contextKeys: [paymentResult.id],
-        amount: parseFloat(Number(paymentResult.transaction_amount ?? transactionAmount).toFixed(2)),
+        amount: parseFloat(
+          Number(paymentResult.transaction_amount ?? numericAmount).toFixed(2)
+        ),
         paymentMethod: formattedCardMethod,
         dateApproved: paymentResult.date_approved,
         payer: cardContextPayload,
@@ -3243,12 +3268,6 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
         shippingServiceId,
         shippingCarrier,
       });
-
-      orderNumber = finalized.orderNumber;
-      orderId = finalized.orderId;
-      blingOrderId = finalized.blingOrderId;
-      blingSyncStatus = finalized.blingSyncStatus;
-      raffleTicketCode = finalized.raffleTicketCode;
 
       return res.json({
         success: true,
@@ -3260,13 +3279,19 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
         paymentMethodId: paymentResult.payment_method_id,
         paymentTypeId: paymentResult.payment_type_id,
         dateApproved: paymentResult.date_approved,
-        orderNumber,
-        orderId,
-        blingOrderId,
-        blingSyncStatus,
-        raffleTicketCode,
+        orderNumber: finalized.orderNumber,
+        orderId: finalized.orderId,
+        blingOrderId: finalized.blingOrderId,
+        blingSyncStatus: finalized.blingSyncStatus,
+        raffleTicketCode: finalized.raffleTicketCode,
       });
     }
+
+    console.warn('[MP Card Non-Approved]', {
+      paymentId: paymentResult.id,
+      status: paymentResult.status,
+      statusDetail: paymentResult.status_detail,
+    });
 
     return res.status(400).json({
       success: false,
@@ -3277,7 +3302,7 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
         'Pagamento não aprovado na hora. Verifique o cartão, tente outro cartão de crédito ou pague via Pix com 5% de desconto.',
     });
   } catch (error: any) {
-    console.error('Error processing transparent card payment:', error);
+    console.error('[MP Card Exception]', error);
     return res.status(500).json({
       success: false,
       error: error.message || 'Erro interno ao processar pagamento com cartão',

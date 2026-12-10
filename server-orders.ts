@@ -794,6 +794,14 @@ async function syncOrderToBling(params: {
   const paymentMethodBlingId = await getBlingPaymentMethodId(params.paymentMethod);
 
   const blingStoreId = getBlingStoreId();
+const isStorePickup =
+    String((params as any).shippingCarrier || '').toLowerCase().includes('retirada') ||
+    !params.shippingAddress?.street;
+
+  const addr = params.shippingAddress;
+  const deliverySummary = isStorePickup
+    ? 'MODALIDADE: RETIRADA NA LOJA FÍSICA (Av. João Pinheiro, 353 - Centro, Itabira - MG)'
+    : `MODALIDADE: ENTREGA (${(params as any).shippingCarrier || 'Transportadora'}) | Endereço: ${addr?.street || ''}, ${addr?.number || 'S/N'}${addr?.complement ? ` (${addr.complement})` : ''} - ${addr?.neighborhood || 'Centro'}, ${addr?.city || ''}/${(addr?.state || '').toUpperCase().slice(0, 2)} - CEP: ${(addr?.zip || '').replace(/\D/g, '')}`;
 
   const blingPayload: Record<string, any> = {
     numeroLoja: params.orderNumber,
@@ -801,29 +809,37 @@ async function syncOrderToBling(params: {
     dataSaida: todayDate,
     loja: { id: blingStoreId },
     contato: { id: contactId },
-    observacoes: `[STREET STORE SITE] Pedido ${params.orderNumber} | Pago via ${params.paymentMethod} (MP ID: ${params.paymentId}) | Cliente: ${params.customer.name || 'Cliente'} (${params.customer.email})${params.customer.phone ? ` | WhatsApp: ${params.customer.phone}` : ''}`,
+    observacoes: `[STREET STORE SITE] Pedido ${params.orderNumber} | ${deliverySummary} | Pago via ${params.paymentMethod} (MP ID: ${params.paymentId}) | Cliente: ${params.customer.name || 'Cliente'} (${params.customer.email})${params.customer.phone ? ` | WhatsApp: ${params.customer.phone}` : ''}`,
     itens: blingItems,
   };
 
-  if (params.shippingAddress?.street || shippingDiff > 0) {
+  if (!isStorePickup || shippingDiff > 0) {
     blingPayload.transporte = {
       fretePorConta: shippingDiff > 0 ? 0 : 9,
       frete: shippingDiff,
-      ...(params.shippingAddress?.street
+      etiqueta: isStorePickup
         ? {
-            etiqueta: {
-              nome: params.shippingAddress.name || params.customer.name || 'Cliente Street Store',
-              endereco: params.shippingAddress.street,
-              numero: params.shippingAddress.number || 'S/N',
-              complemento: params.shippingAddress.complement || '',
-              municipio: params.shippingAddress.city || '',
-              uf: (params.shippingAddress.state || '').toUpperCase().slice(0, 2),
-              cep: (params.shippingAddress.zip || '').replace(/\D/g, ''),
-              bairro: params.shippingAddress.neighborhood || 'Centro',
-              nomePais: 'BRASIL',
-            },
+            nome: params.customer.name || 'Retirada na Loja',
+            endereco: 'Avenida João Pinheiro',
+            numero: '353',
+            complemento: 'Retirada na Loja Física',
+            municipio: 'Itabira',
+            uf: 'MG',
+            cep: '35900539',
+            bairro: 'Centro',
+            nomePais: 'BRASIL',
           }
-        : {}),
+        : {
+            nome: (addr as any)?.name || params.customer.name || 'Cliente Street Store',
+            endereco: addr?.street || '',
+            numero: addr?.number || 'S/N',
+            complemento: addr?.complement || '',
+            municipio: addr?.city || '',
+            uf: (addr?.state || '').toUpperCase().slice(0, 2),
+            cep: (addr?.zip || '').replace(/\D/g, ''),
+            bairro: addr?.neighborhood || 'Centro',
+            nomePais: 'BRASIL',
+          },
     };
   }
 

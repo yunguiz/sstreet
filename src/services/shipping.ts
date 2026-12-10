@@ -39,6 +39,7 @@ export interface TrackedOrderProduct {
   quantity: number;
   variant?: string;
   image?: string;
+  color?: string | null;
 }
 
 export interface TrackedOrder {
@@ -46,10 +47,19 @@ export interface TrackedOrder {
   orderId: number | string;
   status: string;
   paymentStatus: string;
+  paymentMethod?: string | null;
+  paymentId?: string | number | null;
   shippingStatus: string;
   shippingCarrier: string;
   trackingNumber?: string | null;
   trackingUrl?: string | null;
+  expiresAtMs?: number | null;
+  expiresAt?: string | null;
+  pendingPaymentId?: string | number | null;
+  pixCopyPaste?: string | null;
+  qrCode?: string | null;
+  pixKey?: string | null;
+  qrCodeBase64?: string | null;
   customer?: {
     name: string;
     email: string;

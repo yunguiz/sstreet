@@ -13,8 +13,8 @@ export { blingApiFetch, getValidBlingToken } from './blingAuth.js';
 /**
  * 1. HTTP Function de Callback (blingCallback):
  * Recebe ?code=... da URL de redirecionamento do Bling OAuth 2.0,
- * troca pelos primeiros tokens via POST https://api.bling.com.br/v3/oauth/token
- * e salva na tabela BlingIntegration do PostgreSQL via Data Connect Admin SDK.
+ * troca pelos primeiros tokens via POST https://www.bling.com.br/Api/v3/oauth/token
+ * e salva no documento unificado `integrations/bling` do Firestore.
  */
 export const blingCallback = onRequest(
   {
@@ -53,10 +53,10 @@ export const blingCallback = onRequest(
             <div style="background:#171717;border:1px solid #2a2a2a;border-radius:12px;padding:32px;max-width:440px;text-align:center;">
               <h2 style="margin-top:0;color:#22c55e;">Bling ERP v3 Autorizado!</h2>
               <p style="color:#b3b3b3;font-size:14px;">
-                Tokens iniciais salvos com segurança no PostgreSQL via Firebase Data Connect (<code>BlingIntegration</code>).
+                Tokens iniciais salvos com segurança no repositório unificado Firestore (<code>integrations/bling</code>).
               </p>
               <p style="color:#737373;font-size:12px;">
-                Próxima expiração do accessToken: ${new Date(saved.expiresAtMs).toISOString()}
+                Próxima expiração do access_token: ${new Date(saved.expiresAtMs).toISOString()}
               </p>
             </div>
           </body>
@@ -72,7 +72,7 @@ export const blingCallback = onRequest(
 
 /**
  * 2. Prevenção de Inatividade (onSchedule a cada 15 dias):
- * Chama getValidBlingToken() periodicamente para rotacionar o refreshToken no PostgreSQL
+ * Chama getValidBlingToken() periodicamente para rotacionar o refresh_token no Firestore
  * antes do limite de 30 dias sem uso imposto pelo Bling v3.
  */
 export const keepBlingTokenAlive = onSchedule(
@@ -83,7 +83,7 @@ export const keepBlingTokenAlive = onSchedule(
     secrets: [BLING_CLIENT_ID_SECRET, BLING_CLIENT_SECRET_SECRET],
   },
   async () => {
-    logger.info('Executando rotina preventiva de 15 dias do token Bling via Data Connect...');
+    logger.info('Executando rotina preventiva de 15 dias do token Bling via Firestore...');
     const token = await getValidBlingToken();
     logger.info('Token Bling validado/rotacionado com sucesso.', { hasToken: Boolean(token) });
   }

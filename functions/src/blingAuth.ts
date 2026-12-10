@@ -1,42 +1,33 @@
-import { getApps, initializeApp } from 'firebase-admin/app';
-import { ConnectorConfig, getDataConnect } from 'firebase-admin/data-connect';
+import { App, getApps, initializeApp } from 'firebase-admin/app';
+import { Firestore, getFirestore, Timestamp } from 'firebase-admin/firestore';
 import { defineSecret } from 'firebase-functions/params';
 import * as logger from 'firebase-functions/logger';
 
-// Credenciais protegidas via Firebase Secrets (fallback para process.env no emulador local)
+// Credenciais protegidas via Firebase Secrets (fallback para process.env no emulador/ambiente local)
 export const BLING_CLIENT_ID_SECRET = defineSecret('BLING_CLIENT_ID');
 export const BLING_CLIENT_SECRET_SECRET = defineSecret('BLING_CLIENT_SECRET');
 
-const BLING_TOKEN_ENDPOINT = 'https://api.bling.com.br/v3/oauth/token';
-const BLING_API_BASE = 'https://api.bling.com.br/v3';
+export const BLING_AUTHORIZE_URL = 'https://www.bling.com.br/Api/v3/oauth/authorize';
+export const BLING_TOKEN_ENDPOINT = 'https://www.bling.com.br/Api/v3/oauth/token';
+export const BLING_TOKEN_FALLBACK_ENDPOINT = 'https://api.bling.com.br/v3/oauth/token';
+export const BLING_API_BASE = 'https://api.bling.com.br/v3';
 
-const FIXED_INTEGRATION_ID = 'default';
+const BLING_FIRESTORE_DOC = 'integrations/bling';
+const PROVISIONED_DB_FALLBACK = 'ai-studio-streetstoreautor-c6d5cd06-e80e-408d-80ad-ef741184e925';
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
-const REFRESH_MARGIN_MS = 10 * 60 * 1000; // Renova automaticamente se faltar < 10 min para expiresAt
+const REFRESH_MARGIN_MS = 10 * 60 * 1000; // Renova automaticamente se faltar < 10 min para expires_at
 
-export interface BlingIntegrationRecord {
-  id: string;
-  accessToken: string;
-  refreshToken: string;
-  expiresAt: string; // Timestamp ISO-8601 retornado pelo Data Connect PostgreSQL
-  expiresIn: number;
-  tokenType: string;
-  scope?: string | null;
-  updatedAt?: string;
-}
-
-interface GetBlingTokenQueryData {
-  blingIntegration: BlingIntegrationRecord | null;
-}
-
-interface UpsertBlingTokenVariables {
-  id: string;
-  accessToken: string;
-  refreshToken: string;
-  expiresAt: string;
-  expiresIn: number;
-  tokenType: string;
-  scope: string | null;
+export interface BlingFirestoreTokenDoc {
+  access_token: string;
+  refresh_token: string;
+  expires_at: number; // Timestamp UTC em milissegundos
+  expires_at_iso?: string;
+  expires_in?: number;
+  token_type?: string;
+  scope?: string;
+  obtained_at?: number;
+  updated_at?: string;
+  refreshing_until?: number;
 }
 
 interface BlingOAuthResponse {
@@ -51,16 +42,31 @@ interface BlingOAuthResponse {
 
 let inFlightRefreshPromise: Promise<string> | null = null;
 
-function getAdminDataConnect() {
+function resolveDatabaseId(app: App): string {
+  const envDb = (process.env.FIREBASE_DATABASE_ID || '').trim();
+  if (envDb && envDb !== '(default)') {
+    return envDb;
+  }
+  const projectId = (
+    app.options.projectId ||
+    process.env.GCLOUD_PROJECT ||
+    process.env.GOOGLE_CLOUD_PROJECT ||
+    process.env.FIREBASE_PROJECT_ID ||
+    ''
+  ).trim();
+  if (projectId === 'gen-lang-client-0932917743') {
+    return PROVISIONED_DB_FALLBACK;
+  }
+  return '(default)';
+}
+
+function getUnifiedFirestore(): Firestore {
   const app = getApps().length > 0 ? getApps()[0] : initializeApp();
-
-  const connectorConfig: ConnectorConfig = {
-    location: (process.env.DATACONNECT_LOCATION || 'southamerica-east1').trim(),
-    serviceId: (process.env.DATACONNECT_SERVICE_ID || 'street-store-dataconnect').trim(),
-    connector: (process.env.DATACONNECT_CONNECTOR || 'default').trim(),
-  };
-
-  return getDataConnect(connectorConfig, app);
+  const databaseId = resolveDatabaseId(app);
+  if (databaseId && databaseId !== '(default)') {
+    return getFirestore(app, databaseId);
+  }
+  return getFirestore(app);
 }
 
 function getBlingCredentials(): { clientId: string; clientSecret: string } {
@@ -101,36 +107,88 @@ function buildBasicAuthHeader(): string {
   return `Basic ${encoded}`;
 }
 
-function parseExpiresAtMs(rawExpiresAt: string | number | undefined): number {
-  if (typeof rawExpiresAt === 'number' && Number.isFinite(rawExpiresAt)) {
-    return rawExpiresAt;
-  }
-  if (typeof rawExpiresAt === 'string' && rawExpiresAt.trim()) {
-    const parsed = Date.parse(rawExpiresAt);
-    if (Number.isFinite(parsed)) {
-      return parsed;
+function extractJwtExpiresAtMs(token?: string): number {
+  if (!token || !token.includes('.')) return 0;
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return 0;
+    const payloadB64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const jsonStr = Buffer.from(payloadB64, 'base64').toString('utf8');
+    const parsed = JSON.parse(jsonStr) as { exp?: unknown };
+    if (typeof parsed.exp === 'number' && Number.isFinite(parsed.exp) && parsed.exp > 0) {
+      return parsed.exp * 1000;
     }
+  } catch {
+    // Bling pode emitir token opaco
   }
   return 0;
 }
 
-/**
- * Busca o registro BlingIntegration (id="default") no PostgreSQL via Data Connect Admin SDK.
- */
-async function getBlingIntegrationFromDb(): Promise<BlingIntegrationRecord | null> {
-  const dc = getAdminDataConnect();
-  const response = await dc.executeQuery<GetBlingTokenQueryData, { id: string }>('GetBlingToken', {
-    id: FIXED_INTEGRATION_ID,
+function resolveExpiresAtMs(rawExpiresAt: unknown, accessToken?: string): number {
+  if (typeof rawExpiresAt === 'number' && Number.isFinite(rawExpiresAt) && rawExpiresAt > 0) {
+    return rawExpiresAt;
+  }
+  if (rawExpiresAt && typeof (rawExpiresAt as Timestamp).toMillis === 'function') {
+    return (rawExpiresAt as Timestamp).toMillis();
+  }
+  if (typeof rawExpiresAt === 'string' && rawExpiresAt.trim()) {
+    const parsed = Date.parse(rawExpiresAt);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return extractJwtExpiresAtMs(accessToken);
+}
+
+function isTokenExpiringOrExpired(accessToken: string | undefined, expiresAtMs: number): boolean {
+  if (!accessToken || !accessToken.trim()) return true;
+  const jwtExp = extractJwtExpiresAtMs(accessToken);
+  const effectiveExpiresAt =
+    expiresAtMs > 0 && jwtExp > 0 ? Math.min(expiresAtMs, jwtExp) : expiresAtMs || jwtExp;
+  if (effectiveExpiresAt <= 0) return true;
+  return effectiveExpiresAt - Date.now() <= REFRESH_MARGIN_MS;
+}
+
+async function postBlingTokenForm(body: URLSearchParams): Promise<{ status: number; rawText: string; ok: boolean }> {
+  const headers = {
+    Authorization: buildBasicAuthHeader(),
+    'Content-Type': 'application/x-www-form-urlencoded',
+    Accept: 'application/json',
+    'User-Agent': 'StreetStore/1.0',
+  };
+
+  let response = await fetch(BLING_TOKEN_ENDPOINT, {
+    method: 'POST',
+    headers,
+    body: body.toString(),
   });
 
-  return response.data?.blingIntegration ?? null;
+  if (response.status === 403) {
+    response = await fetch(BLING_TOKEN_FALLBACK_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: body.toString(),
+    });
+  }
+
+  const rawText = await response.text();
+  return { status: response.status, rawText, ok: response.ok };
 }
 
 /**
- * Sobrescreve ambos os tokens (accessToken, refreshToken) e expiresAt no PostgreSQL
- * via mutation protegida UpsertBlingToken (@auth(level: NO_ACCESS)).
+ * Busca o documento unificado `integrations/bling` no Firestore.
  */
-async function saveBlingIntegrationToDb(payload: BlingOAuthResponse): Promise<{
+async function getBlingIntegrationFromFirestore(): Promise<Partial<BlingFirestoreTokenDoc> | null> {
+  const db = getUnifiedFirestore();
+  const snap = await db.doc(BLING_FIRESTORE_DOC).get();
+  if (!snap.exists) return null;
+  return snap.data() as Partial<BlingFirestoreTokenDoc>;
+}
+
+/**
+ * Sobrescreve ambos os tokens (access_token, refresh_token) e expires_at em `integrations/bling` no Firestore.
+ */
+async function saveBlingIntegrationToFirestore(payload: BlingOAuthResponse): Promise<{
   accessToken: string;
   refreshToken: string;
   expiresAtMs: number;
@@ -144,19 +202,24 @@ async function saveBlingIntegrationToDb(payload: BlingOAuthResponse): Promise<{
   const expiresAtMs = now + (payload.expires_in ? expiresInSec * 1000 : SIX_HOURS_MS);
   const expiresAtIso = new Date(expiresAtMs).toISOString();
 
-  const dc = getAdminDataConnect();
-  await dc.executeMutation<Record<string, unknown>, UpsertBlingTokenVariables>('UpsertBlingToken', {
-    id: FIXED_INTEGRATION_ID,
-    accessToken: payload.access_token,
-    refreshToken: payload.refresh_token,
-    expiresAt: expiresAtIso,
-    expiresIn: expiresInSec,
-    tokenType: payload.token_type || 'Bearer',
-    scope: payload.scope ?? null,
-  });
+  const docData: BlingFirestoreTokenDoc = {
+    access_token: payload.access_token,
+    refresh_token: payload.refresh_token,
+    expires_at: expiresAtMs,
+    expires_at_iso: expiresAtIso,
+    expires_in: expiresInSec,
+    token_type: payload.token_type || 'Bearer',
+    scope: payload.scope || '',
+    obtained_at: now,
+    updated_at: new Date(now).toISOString(),
+    refreshing_until: 0,
+  };
 
-  logger.info('Tokens do Bling gravados no PostgreSQL via Data Connect.', {
-    id: FIXED_INTEGRATION_ID,
+  const db = getUnifiedFirestore();
+  await db.doc(BLING_FIRESTORE_DOC).set(docData, { merge: false });
+
+  logger.info('Tokens do Bling gravados no repositório unificado Firestore.', {
+    doc: BLING_FIRESTORE_DOC,
     expiresAt: expiresAtIso,
   });
 
@@ -169,7 +232,7 @@ async function saveBlingIntegrationToDb(payload: BlingOAuthResponse): Promise<{
 
 /**
  * Troca o authorization code (?code=...) pelos primeiros access_token e refresh_token
- * e persiste na tabela BlingIntegration do PostgreSQL.
+ * e persiste no documento unificado `integrations/bling` do Firestore.
  */
 export async function exchangeBlingAuthorizationCode(
   code: string,
@@ -190,87 +253,151 @@ export async function exchangeBlingAuthorizationCode(
     body.set('redirect_uri', configuredRedirect);
   }
 
-  const response = await fetch(BLING_TOKEN_ENDPOINT, {
-    method: 'POST',
-    headers: {
-      Authorization: buildBasicAuthHeader(),
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Accept: 'application/json',
-    },
-    body: body.toString(),
-  });
+  const { status, rawText, ok } = await postBlingTokenForm(body);
 
-  const rawText = await response.text();
   let json: BlingOAuthResponse;
   try {
     json = JSON.parse(rawText) as BlingOAuthResponse;
   } catch {
-    throw new Error(`Resposta inválida do Bling [${response.status}]: ${rawText}`);
+    throw new Error(`Resposta inválida do Bling [${status}]: ${rawText}`);
   }
 
-  if (!response.ok || json.error || !json.access_token || !json.refresh_token) {
+  if (!ok || json.error || !json.access_token || !json.refresh_token) {
     const errMsg =
       (typeof json.error === 'object' ? json.error?.message || json.error?.description : json.error) ||
       json.error_description ||
       rawText;
-    throw new Error(`Falha ao trocar authorization_code no Bling [${response.status}]: ${errMsg}`);
+    throw new Error(`Falha ao trocar authorization_code no Bling [${status}]: ${errMsg}`);
   }
 
-  return saveBlingIntegrationToDb(json);
+  return saveBlingIntegrationToFirestore(json);
 }
 
 /**
- * Renova o par de tokens via grant_type=refresh_token.
+ * Renova o par de tokens via grant_type=refresh_token com trava distribuída em `integrations/bling`.
  * Regra crítica do Bling v3: o refresh_token antigo é invalidado imediatamente,
- * portanto ambos (accessToken e novo refreshToken) + expiresAt (now + 6h) são sobrescritos no PostgreSQL.
+ * portanto ambos (access_token e novo refresh_token) + expires_at são sobrescritos no Firestore.
  */
-export async function refreshBlingTokens(currentRefreshToken: string): Promise<string> {
+export async function refreshBlingTokens(
+  currentRefreshToken: string,
+  options?: { force?: boolean; failedAccessToken?: string }
+): Promise<string> {
   if (inFlightRefreshPromise) {
     return inFlightRefreshPromise;
   }
 
   inFlightRefreshPromise = (async () => {
-    const cleanRefresh = currentRefreshToken.trim();
-    if (!cleanRefresh) {
-      throw new Error('refreshToken ausente na tabela BlingIntegration.');
+    const db = getUnifiedFirestore();
+    const docRef = db.doc(BLING_FIRESTORE_DOC);
+
+    let tokenToUse = currentRefreshToken.trim();
+    const lockUntil = Date.now() + 15000;
+    const failedToken = (options?.failedAccessToken || '').trim();
+
+    try {
+      const txResult = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        if (!snap.exists) {
+          return { action: 'proceed' as const, refreshToken: tokenToUse, accessToken: '' };
+        }
+        const data = snap.data() as Partial<BlingFirestoreTokenDoc>;
+        const latestAccess = (data.access_token || '').trim();
+        const latestExpires = resolveExpiresAtMs(data.expires_at, latestAccess);
+        const latestRefresh = (data.refresh_token || '').trim();
+
+        const isDifferentValidToken =
+          !options?.force || (Boolean(failedToken) && latestAccess !== failedToken);
+
+        if (latestAccess && isDifferentValidToken && !isTokenExpiringOrExpired(latestAccess, latestExpires)) {
+          return { action: 'use_existing' as const, accessToken: latestAccess, refreshToken: latestRefresh };
+        }
+
+        if (typeof data.refreshing_until === 'number' && data.refreshing_until > Date.now()) {
+          return { action: 'wait_peer' as const, accessToken: latestAccess, refreshToken: latestRefresh };
+        }
+
+        tx.set(docRef, { refreshing_until: lockUntil }, { merge: true });
+        return {
+          action: 'proceed' as const,
+          accessToken: latestAccess,
+          refreshToken: latestRefresh || tokenToUse,
+        };
+      });
+
+      if (txResult.action === 'use_existing' && txResult.accessToken) {
+        return txResult.accessToken;
+      }
+
+      if (txResult.action === 'wait_peer') {
+        await new Promise((r) => setTimeout(r, 1200));
+        const afterWait = await docRef.get();
+        const afterData = afterWait.data() as Partial<BlingFirestoreTokenDoc> | undefined;
+        const afterAccess = (afterData?.access_token || '').trim();
+        const afterExpires = resolveExpiresAtMs(afterData?.expires_at, afterAccess);
+        if (afterAccess && !isTokenExpiringOrExpired(afterAccess, afterExpires) && afterAccess !== failedToken) {
+          return afterAccess;
+        }
+        if (afterData?.refresh_token) {
+          tokenToUse = afterData.refresh_token.trim();
+        }
+      } else if (txResult.refreshToken) {
+        tokenToUse = txResult.refreshToken;
+      }
+    } catch {
+      // Continua com tokenToUse caso transação sofra contenção
+    }
+
+    if (!tokenToUse) {
+      throw new Error('refresh_token ausente no documento integrations/bling.');
     }
 
     const body = new URLSearchParams({
       grant_type: 'refresh_token',
-      refresh_token: cleanRefresh,
+      refresh_token: tokenToUse,
     });
 
-    const response = await fetch(BLING_TOKEN_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        Authorization: buildBasicAuthHeader(),
-        'Content-Type': 'application/x-www-form-urlencoded',
-        Accept: 'application/json',
-      },
-      body: body.toString(),
-    });
+    const { status, rawText, ok } = await postBlingTokenForm(body);
 
-    const rawText = await response.text();
     let json: BlingOAuthResponse;
     try {
       json = JSON.parse(rawText) as BlingOAuthResponse;
     } catch {
-      throw new Error(`Erro ao renovar token Bling [${response.status}]: ${rawText}`);
+      await docRef.set({ refreshing_until: 0 }, { merge: true }).catch(() => {});
+      throw new Error(`Erro ao renovar token Bling [${status}]: ${rawText}`);
     }
 
-    if (!response.ok || json.error || !json.access_token || !json.refresh_token) {
+    if (!ok || json.error || !json.access_token || !json.refresh_token) {
+      await docRef.set({ refreshing_until: 0 }, { merge: true }).catch(() => {});
+
+      // Recupera caso outro processo (Vercel/Express) tenha acabado de rotacionar no Firestore
+      const fallbackSnap = await docRef.get().catch(() => null);
+      const fallbackData = fallbackSnap?.data() as Partial<BlingFirestoreTokenDoc> | undefined;
+      const fallbackRefresh = (fallbackData?.refresh_token || '').trim();
+      const fallbackAccess = (fallbackData?.access_token || '').trim();
+      const fallbackExpires = resolveExpiresAtMs(fallbackData?.expires_at, fallbackAccess);
+
+      if (
+        fallbackAccess &&
+        fallbackRefresh &&
+        fallbackRefresh !== tokenToUse &&
+        fallbackExpires > Date.now() &&
+        fallbackAccess !== failedToken
+      ) {
+        return fallbackAccess;
+      }
+
       const errMsg =
         (typeof json.error === 'object' ? json.error?.message || json.error?.description : json.error) ||
         json.error_description ||
         rawText;
       logger.error('Erro na renovação automática do token Bling.', {
-        status: response.status,
+        status,
         error: errMsg,
       });
-      throw new Error(`Erro ao renovar token no Bling [${response.status}]: ${errMsg}`);
+      throw new Error(`Erro ao renovar token no Bling [${status}]: ${errMsg}`);
     }
 
-    const saved = await saveBlingIntegrationToDb(json);
+    const saved = await saveBlingIntegrationToFirestore(json);
     return saved.accessToken;
   })().finally(() => {
     inFlightRefreshPromise = null;
@@ -280,30 +407,27 @@ export async function refreshBlingTokens(currentRefreshToken: string): Promise<s
 }
 
 /**
- * Função Auxiliar (getValidBlingToken):
- * Lê o registro BlingIntegration no PostgreSQL via Data Connect antes de qualquer chamada na API do Bling.
- * Se faltar menos de 10 minutos para o expiresAt (ou se já venceu), renova automaticamente.
+ * Lê o documento unificado `integrations/bling` no Firestore antes de qualquer chamada na API do Bling.
+ * Se faltar menos de 10 minutos para o expires_at (ou se já venceu), renova automaticamente.
  */
 export async function getValidBlingToken(): Promise<string> {
-  const record = await getBlingIntegrationFromDb();
+  const record = await getBlingIntegrationFromFirestore();
   if (!record) {
     throw new Error(
-      'Registro BlingIntegration ("default") não encontrado no PostgreSQL. Realize a autorização inicial via blingCallback (?code=...).'
+      'Documento integrations/bling não encontrado no Firestore. Realize a autorização inicial via /api/bling/callback (?code=...).'
     );
   }
 
-  const accessToken = (record.accessToken || '').trim();
-  const refreshToken = (record.refreshToken || '').trim();
-  const expiresAtMs = parseExpiresAtMs(record.expiresAt);
+  const accessToken = (record.access_token || '').trim();
+  const refreshToken = (record.refresh_token || '').trim();
+  const expiresAtMs = resolveExpiresAtMs(record.expires_at, accessToken);
 
   if (!refreshToken) {
-    throw new Error('Registro BlingIntegration sem refreshToken válido. Reautorize o aplicativo no Bling.');
+    throw new Error('Documento integrations/bling sem refresh_token válido. Reautorize o aplicativo no Bling.');
   }
 
-  const remainingMs = expiresAtMs - Date.now();
-  const mustRefresh = !accessToken || expiresAtMs <= 0 || remainingMs < REFRESH_MARGIN_MS;
-
-  if (mustRefresh) {
+  if (isTokenExpiringOrExpired(accessToken, expiresAtMs)) {
+    const remainingMs = expiresAtMs - Date.now();
     logger.info('Token do Bling próximo do vencimento (<10min) ou expirado. Renovando automaticamente...', {
       remainingSeconds: Math.round(remainingMs / 1000),
     });
@@ -326,21 +450,26 @@ export async function blingApiFetch<T = unknown>(endpoint: string, init: Request
       Authorization: `Bearer ${token}`,
       Accept: 'application/json',
       'Content-Type': 'application/json',
+      'User-Agent': 'StreetStore/1.0',
       ...(init.headers || {}),
     },
   });
 
   if (response.status === 401) {
-    const latest = await getBlingIntegrationFromDb();
-    const currentRefresh = (latest?.refreshToken || '').trim();
+    const latest = await getBlingIntegrationFromFirestore();
+    const currentRefresh = (latest?.refresh_token || '').trim();
     if (currentRefresh) {
-      const freshToken = await refreshBlingTokens(currentRefresh);
+      const freshToken = await refreshBlingTokens(currentRefresh, {
+        force: true,
+        failedAccessToken: token,
+      });
       const retryResponse = await fetch(url, {
         ...init,
         headers: {
           Authorization: `Bearer ${freshToken}`,
           Accept: 'application/json',
           'Content-Type': 'application/json',
+          'User-Agent': 'StreetStore/1.0',
           ...(init.headers || {}),
         },
       });

@@ -19,9 +19,9 @@ import {
   Loader2,
   QrCode
 } from 'lucide-react';
-import { TrackedOrder, trackOrder, getMyOrders, requestOrderReturn } from '../services/catalog';
 import { CustomerProfile } from '../services/auth';
 import { confirmPixPayment, getPaymentStatus } from '../services/mercadopago';
+import { TrackedOrder, trackOrder, requestOrderReturn } from '../services/shipping';
 
 interface OrderTrackingModalProps {
   isOpen: boolean;
@@ -116,15 +116,30 @@ export function OrderTrackingModal({
     setReturnProtocol(null);
 
     try {
-      const res = await getMyOrders();
-      if (res.success && Array.isArray(res.orders)) {
-        const now = Date.now();
-        setNowMs(now);
-        setOrders(res.orders.filter((o) => isOrderActiveForDisplay(o, now)));
-      } else {
+      const lookupQuery = String(currentUser?.email || currentUser?.phone || '').trim();
+      if (!lookupQuery) {
         setOrders([]);
-        if (res.error) setErrorMessage(res.error);
+        return;
       }
+
+      const res: any = await trackOrder(lookupQuery);
+      const rawOrders = Array.isArray(res)
+        ? res
+        : Array.isArray(res?.orders)
+          ? res.orders
+          : res?.order
+            ? [res.order]
+            : res?.success && res?.orderNumber
+              ? [res]
+              : [];
+
+      const now = Date.now();
+      setNowMs(now);
+      setOrders(
+        rawOrders
+          .map((item: any) => (item?.order ? item.order : item) as TrackedOrder)
+          .filter((o: TrackedOrder) => Boolean(o) && isOrderActiveForDisplay(o, now))
+      );
     } catch {
       setOrders([]);
       setErrorMessage('Erro ao carregar os pedidos da sua conta. Tente novamente em instantes.');
