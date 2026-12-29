@@ -88,15 +88,7 @@ export function isExcludedCatalogItem(product: Partial<Product> | any): boolean 
     return true;
   }
 
-  // 2. Todos os óculos
-  if (
-    /\b(oculos|juliet|penny|romeo|mirage|miragem|x-metal|x metal)\b/i.test(fullText) ||
-    fullText.includes('osm100') ||
-    (/\bradar\b/i.test(rawName) && /\b(ev|lente|oakley|metal|sol|armacao)\b/i.test(fullText)) ||
-    (/\boakley\b/i.test(rawName) && (rawSubcat === 'acessorios-metal' || /\b(lente|armacao|sol|polarizad)/i.test(fullText)))
-  ) {
-    return true;
-  }
+  // 2. (Removido a pedido da loja: óculos voltaram a ser exibidos no catálogo)
 
   // 3. Bolsas e bags (mantendo calça baggy intacta)
   if (
@@ -107,19 +99,10 @@ export function isExcludedCatalogItem(product: Partial<Product> | any): boolean 
     return true;
   }
 
-  // 4. Todas as meias (qualquer marca/campo, preservando "meia malha", "meia estacao", "meia manga") e bonés Chronic/Tripside
+  // 4. Bonés Chronic/Tripside e aba curva (meias voltaram a ser exibidas no catálogo)
   const isNewEra = /\bnew\s*era\b/i.test(`${rawName} ${rawSku} ${rawDesc}`);
   const isChronicOrTripside = /\b(chronic|trip\s*side|tripside)\b/i.test(allCatalogText);
   const isBone = rawSubcat === 'bones' || /\bbones?\b/i.test(rawName);
-  const textWithoutMeiaFalsePositives = allCatalogText.replace(
-    /\bmeia[\s-]+(?:malha|estacao|manga)\b/gi,
-    ' '
-  );
-  const isMeia = /\bmeias?\b/i.test(textWithoutMeiaFalsePositives);
-
-  if (isMeia) {
-    return true;
-  }
 
   if (isBone && !isNewEra) {
     if (isChronicOrTripside || rawName.includes('aba curva')) {
@@ -267,8 +250,47 @@ export function isExcludedCatalogItem(product: Partial<Product> | any): boolean 
   return false;
 }
 
+/**
+ * Products explicitly kept visible in the storefront catalog even when their Bling ERP
+ * stock temporarily reaches 0 (displayed as out-of-stock until restocked in Bling).
+ */
+export function isAlwaysVisibleCatalogItem(product: Partial<Product> | any): boolean {
+  if (!product) return false;
+
+  const rawId = String(product.integration?.blingId || product.blingId || product.id || '')
+    .replace(/^bling-/i, '')
+    .trim();
+  if (rawId === '16587600869' || rawId === '16587606202') {
+    return true;
+  }
+
+  const rawSku = normalizeHiddenText(product.integration?.sku || product.sku || product.codigo || '');
+  if (rawSku.startsWith('cfa502') || rawSku.startsWith('cfa505')) {
+    return true;
+  }
+
+  const rawName = normalizeHiddenText(product.name || product.nome || '');
+  if (
+    rawName.includes('futebol americano') &&
+    /\braiders?\b/i.test(rawName) &&
+    /\b(pret[ao]|branc[ao])\b/i.test(rawName)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export function isProductHidden(product: Partial<Product> | any): boolean {
   if (!product) return false;
+
+  if (isExcludedCatalogItem(product)) {
+    return true;
+  }
+
+  if (isAlwaysVisibleCatalogItem(product)) {
+    return false;
+  }
 
   // Automatically hide any out-of-stock product from the site
   if (typeof product.stockCount === 'number' && product.stockCount <= 0) {
@@ -281,7 +303,7 @@ export function isProductHidden(product: Partial<Product> | any): boolean {
     return true;
   }
 
-  return isExcludedCatalogItem(product);
+  return false;
 }
 
 export function filterVisibleProducts<T = Product>(products: T[]): T[] {

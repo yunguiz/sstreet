@@ -30,7 +30,8 @@ import {
 } from './lib/blingToken.js';
 import { syncAllBlingProdutosToFirestore, syncImageStoreToFirestore } from './lib/blingSyncProdutos.js';
 import { FieldValue } from 'firebase-admin/firestore';
-import { filterVisibleProducts, isExcludedCatalogItem } from './src/lib/hiddenProducts.js';
+import { filterVisibleProducts, isAlwaysVisibleCatalogItem, isExcludedCatalogItem } from './src/lib/hiddenProducts.js';
+import { resolveEffectiveProductPricing } from './src/lib/promoPricing.js';
 import {
   detectColorFromText,
   inferStoreCategory,
@@ -84,7 +85,7 @@ const PORT = parseInt(process.env.PORT || '3000', 10);
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
-// In-memory catalog cache for instant responses and automatic background sync (up to 1350 Bling products)
+// In-memory catalog cache for instant responses and automatic background sync (up to 2000+ Bling products)
 let catalogCache: {
   products: any[];
   count: number;
@@ -254,7 +255,13 @@ async function loadCatalogFromFirestoreFallback(): Promise<any[]> {
       const subcategory = d.subcategoriaStore || inferred.subcategory;
       const groupSku = String(d.codigo || `BLING-${blingId}`).trim();
       const basePrice = Number(d.preco || 0);
-      const priceVal = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : 119.9;
+      const rawPriceVal = Number.isFinite(basePrice) && basePrice > 0 ? basePrice : 119.9;
+      const pricing = resolveEffectiveProductPricing(
+        { name: baseName, category, subcategory },
+        rawPriceVal,
+        1.3
+      );
+      const priceVal = pricing.price;
 
       const dedupeByCanonical = (urls: string[]): string[] => {
         const seen = new Set<string>();
@@ -288,7 +295,7 @@ async function loadCatalogFromFirestoreFallback(): Promise<any[]> {
             return {
               id: Number(v.blingId || blingId),
               sku: String(v.codigo || `${groupSku}-${vMeta.size}`),
-              price: Number.isFinite(vPrice) && vPrice > 0 ? vPrice : priceVal,
+              price: pricing.promoApplied ? priceVal : (Number.isFinite(vPrice) && vPrice > 0 ? vPrice : priceVal),
               stock: vStock,
               size: String(v.tamanho || vMeta.size || 'Tamanho Único'),
               ...(v.cor || vMeta.color?.name ? { color: String(v.cor || vMeta.color?.name) } : {}),
@@ -310,18 +317,25 @@ async function loadCatalogFromFirestoreFallback(): Promise<any[]> {
           ];
 
       const totalStock = variantsList.reduce((acc, v) => acc + Math.max(0, Number(v.stock || 0)), 0);
-      if (totalStock <= 0) return;
+      const keepOutOfStockVisible = isAlwaysVisibleCatalogItem({
+        id: blingId,
+        blingId,
+        name: baseName,
+        integration: { sku: groupSku, blingId },
+      });
+      if (totalStock <= 0 && !keepOutOfStockVisible) return;
 
       const inStockVariants = variantsList.filter((v) => v.stock > 0);
-      const rawSizes = inStockVariants.map((v) => v.size).filter(Boolean);
+      const sourceVariantsForMeta = inStockVariants.length > 0 ? inStockVariants : variantsList;
+      const rawSizes = sourceVariantsForMeta.map((v) => v.size).filter(Boolean);
       const hasExplicit = rawSizes.some((s) => s !== 'Tamanho Único' && s !== 'Único');
       const activeSizes = hasExplicit
         ? sortSizes(rawSizes.filter((s) => s !== 'Tamanho Único' && s !== 'Único'))
         : ['Tamanho Único'];
 
-      if (hasExplicit && activeSizes.length === 0) return;
+      if (hasExplicit && activeSizes.length === 0 && !keepOutOfStockVisible) return;
 
-      const rawColors = inStockVariants
+      const rawColors = sourceVariantsForMeta
         .map((v) => (v.color ? detectColorFromName(v.color) || { name: v.color, hex: '#1a1a1a' } : null))
         .filter((c): c is { name: string; hex: string } => Boolean(c));
       const fallbackColor = rawColors.length === 0 ? detectColorFromName(baseName) : null;
@@ -373,8 +387,8 @@ async function loadCatalogFromFirestoreFallback(): Promise<any[]> {
         category,
         subcategory,
         price: priceVal,
-        originalPrice: Math.round(priceVal * 1.3),
-        tag: totalStock <= 3 ? 'POUCAS UNIDADES' : null,
+        originalPrice: pricing.originalPrice,
+        tag: totalStock > 0 && totalStock <= 3 ? 'POUCAS UNIDADES' : null,
         rating: 4.8 + ((numericId % 3) / 10),
         reviewsCount: 15 + (numericId % 40),
         images: finalImages,
@@ -412,7 +426,7 @@ async function loadCatalogFromFirestoreFallback(): Promise<any[]> {
       .sort((a, b) => Number(b.integration?.blingId || 0) - Number(a.integration?.blingId || 0))
       .map((p, idx) => ({
         ...p,
-        tag: (p.stockCount ?? 0) <= 3 ? 'POUCAS UNIDADES' : idx < 16 ? 'NOVO DROP' : null,
+        tag: (p.stockCount ?? 0) <= 0 ? null : ((p.stockCount ?? 0) <= 3 ? 'POUCAS UNIDADES' : idx < 16 ? 'NOVO DROP' : null),
       }));
     return filtered;
   } catch (err: any) {
@@ -833,9 +847,15 @@ async function buildAndCacheCatalog(options?: { forceImageSync?: boolean }) {
 
           // Total stock across actual sellable items/variants
           const totalStock = variantsList.reduce((acc, v) => acc + Math.max(0, v.stock), 0);
+          const keepOutOfStockVisible = isAlwaysVisibleCatalogItem({
+            id: String(group.id),
+            blingId: String(group.id),
+            name: group.baseName,
+            integration: { sku: groupSku, blingId: String(group.id) },
+          });
 
-          // Automatically hide out-of-stock products from the storefront
-          if (totalStock <= 0) {
+          // Automatically hide out-of-stock products from the storefront unless explicitly pinned visible
+          if (totalStock <= 0 && !keepOutOfStockVisible) {
             zeroStockFromBlingKeys.add(normalizedBaseName);
             if (groupSku) zeroStockFromBlingKeys.add(String(groupSku).toUpperCase().trim());
             for (const it of group.items) {
@@ -844,19 +864,20 @@ async function buildAndCacheCatalog(options?: { forceImageSync?: boolean }) {
             continue;
           }
 
-          // Strictly display ONLY sizes registered with stock > 0, sorted in canonical ascending order
+          // Strictly display ONLY sizes registered with stock > 0, falling back to all variant sizes for always-visible out-of-stock items
           const inStockParsed = parsedVariants.filter(pv => pv.stock > 0);
+          const sourceParsedForMeta = inStockParsed.length > 0 ? inStockParsed : parsedVariants;
           const hasExplicitSizes = parsedVariants.some(pv => pv.meta.hasExplicitSize);
           const activeSizes = hasExplicitSizes
-            ? sortSizes(inStockParsed.map(pv => pv.meta.size))
+            ? sortSizes(sourceParsedForMeta.map(pv => pv.meta.size))
             : ['Tamanho Único'];
 
-          if (hasExplicitSizes && activeSizes.length === 0) {
+          if (hasExplicitSizes && activeSizes.length === 0 && !keepOutOfStockVisible) {
             continue;
           }
 
           // Determine real colors strictly from in-stock sellable variants (never polluted by 0-stock variants or parent wash keywords)
-          const rawVariantColors = inStockParsed
+          const rawVariantColors = sourceParsedForMeta
             .map(pv => pv.meta.color)
             .filter((c): c is { name: string; hex: string } => Boolean(c));
           const fallbackBaseColor = rawVariantColors.length === 0 ? detectColorFromName(group.baseName) : null;
@@ -909,7 +930,16 @@ async function buildAndCacheCatalog(options?: { forceImageSync?: boolean }) {
             }
           }
 
-          const priceVal = isNaN(group.price) || group.price <= 0 ? 119.90 : group.price;
+          const rawPriceVal = isNaN(group.price) || group.price <= 0 ? 119.90 : group.price;
+          const pricing = resolveEffectiveProductPricing(
+            { name: group.baseName, category: group.category, subcategory: group.subcategory },
+            rawPriceVal,
+            1.3
+          );
+          const priceVal = pricing.price;
+          const finalVariantsList = pricing.promoApplied
+            ? variantsList.map((v: any) => ({ ...v, price: priceVal }))
+            : variantsList;
 
           // Clean HTML tags (<p>, <br>, etc.) from product description
           const rawBlingDesc = firstItem?.descricaoCurta || firstItem?.descricaoComplementar || '';
@@ -921,7 +951,7 @@ async function buildAndCacheCatalog(options?: { forceImageSync?: boolean }) {
             category: group.category,
             subcategory: group.subcategory,
             price: priceVal,
-            originalPrice: Math.round(priceVal * 1.3),
+            originalPrice: pricing.originalPrice,
             tag: totalStock <= 3 ? 'POUCAS UNIDADES' : (gIdx < 12 ? 'NOVO DROP' : null),
             rating: 4.8 + ((group.id % 3) / 10),
             reviewsCount: 15 + (group.id % 40),
@@ -949,7 +979,7 @@ async function buildAndCacheCatalog(options?: { forceImageSync?: boolean }) {
               },
             },
             canonicalUrl: 'https://www.streetstore.com.br',
-            variantsList
+            variantsList: finalVariantsList
           };
 
           const excludedItem = isExcludedCatalogItem({
@@ -1282,13 +1312,15 @@ async function buildAndCacheCatalog(options?: { forceImageSync?: boolean }) {
     products.forEach((p) => ingestOrAggregate(p));
 
     const allConsolidatedProducts = Array.from(consolidatedMap.values());
-    const inStockProducts = allConsolidatedProducts.filter((p) => (p.stockCount ?? 0) > 0);
+    const inStockProducts = allConsolidatedProducts.filter(
+      (p) => (p.stockCount ?? 0) > 0 || isAlwaysVisibleCatalogItem(p)
+    );
     const visibleProducts = filterVisibleProducts(inStockProducts);
     let finalProducts = unifyProductsByColor(applyBlingImageOverrides(visibleProducts))
       .sort((a, b) => Number(b.integration?.blingId || 0) - Number(a.integration?.blingId || 0))
       .map((p, idx) => ({
         ...p,
-        tag: (p.stockCount ?? 0) <= 3 ? 'POUCAS UNIDADES' : (idx < 16 ? 'NOVO DROP' : null),
+        tag: (p.stockCount ?? 0) <= 0 ? null : ((p.stockCount ?? 0) <= 3 ? 'POUCAS UNIDADES' : (idx < 16 ? 'NOVO DROP' : null)),
       }));
 
     if (finalProducts.length === 0 && !crawlCompletedCleanly) {
@@ -1377,7 +1409,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
   res.json({ ok: true, status: 'healthy', timestamp: new Date().toISOString() });
 });
 
-// Unified Storefront Catalog API (Bling ERP v3 up to 1350 items + Automatic Stock & High-Res Images)
+// Unified Storefront Catalog API (Bling ERP v3 up to 2000+ items + Automatic Stock & High-Res Images)
 app.get('/api/catalog/products', async (req: Request, res: Response) => {
   try {
     const forceRefresh = req.query.refresh === 'true';
@@ -1385,7 +1417,7 @@ app.get('/api/catalog/products', async (req: Request, res: Response) => {
 
     if (!forceRefresh && catalogCache) {
       if (!isCacheFresh) {
-        // Stale-while-revalidate: serve immediately and pull latest 1350 Bling items silently in background
+        // Stale-while-revalidate: serve immediately and pull latest 2000+ Bling items silently in background
         buildAndCacheCatalog({ forceImageSync: false }).catch(() => {});
       }
       return res.json({
@@ -1777,7 +1809,7 @@ app.get('/api/orders/my-orders', async (req: Request, res: Response) => {
 });
 
 // Request Return / Exchange (Melhor Envio Reverse Logistics Integration)
-app.post('/api/orders/:id/return', (req: Request, res: Response) => {
+app.post('/api/orders/:id/return', async (req: Request, res: Response) => {
   try {
     const { id } = req.params;
     const {
@@ -1791,7 +1823,7 @@ app.post('/api/orders/:id/return', (req: Request, res: Response) => {
       details
     } = req.body;
 
-    const result = requestStoreOrderReturn({
+    const result = await requestStoreOrderReturn({
       orderId: id,
       orderNumber: orderNumber || `#${id}`,
       customerEmail: customerEmail || '',
@@ -2003,11 +2035,105 @@ interface LocalPayment {
   shippingServiceId?: number;
   shippingCarrier?: string;
   paymentMethod?: string;
+  paymentType?: string;
+  paymentMethodId?: string;
+  paymentStatusDetail?: string;
+  installments?: number;
   orderId?: number;
   orderNumber?: string;
   blingOrderId?: number;
   blingSyncStatus?: string;
   raffleTicketCode?: string;
+}
+
+function normalizeRaffleText(value: unknown): string {
+  return String(value || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+function isKeychainItem(item: any): boolean {
+  if (!item || typeof item !== 'object') return false;
+  const haystacks = [
+    item.name,
+    item.sku,
+    item.category,
+    item.subcategory,
+    item.description,
+    item.title,
+  ];
+  return haystacks.some((val) => normalizeRaffleText(val).includes('chaveiro'));
+}
+
+function isOrderEligibleForPs5Raffle(items?: any[]): boolean {
+  if (!Array.isArray(items) || items.length === 0) return true;
+  return items.some((it) => !isKeychainItem(it));
+}
+
+function formatCardBrandLabel(methodId?: string): string {
+  const raw = String(methodId || '').toLowerCase().trim();
+  const brandMap: Record<string, string> = {
+    visa: 'Visa',
+    debvisa: 'Visa Débito',
+    master: 'Mastercard',
+    mastercard: 'Mastercard',
+    debmaster: 'Mastercard Débito',
+    elo: 'Elo',
+    debelo: 'Elo Débito',
+    amex: 'American Express',
+    hipercard: 'Hipercard',
+    cabal: 'Cabal',
+    debcabal: 'Cabal Débito',
+    pix: 'Pix',
+  };
+  if (brandMap[raw]) return brandMap[raw];
+  if (!raw) return 'Cartão';
+  return raw.toUpperCase();
+}
+
+function formatMpPaymentMethodLabel(mpData: any, fallbackInstallments?: number): string {
+  const typeId = String(mpData?.payment_type_id || '').toLowerCase().trim();
+  const methodId = String(mpData?.payment_method_id || '').toLowerCase().trim();
+  const installments = Math.max(1, Number(mpData?.installments || fallbackInstallments || 1));
+
+  if (methodId === 'pix' || typeId === 'bank_transfer') {
+    return 'Pix Instantâneo Mercado Pago';
+  }
+
+  const brand = formatCardBrandLabel(methodId);
+  if (typeId === 'debit_card' || methodId.startsWith('deb')) {
+    return `Cartão de Débito (${brand.replace(/\s*D[ée]bito/i, '').trim() || methodId || 'Online'})`;
+  }
+  if (typeId === 'prepaid_card') {
+    return `Cartão Pré-pago (${brand})`;
+  }
+  if (typeId === 'credit_card' || (methodId && methodId !== 'bolbradesco' && methodId !== 'pec')) {
+    return `Cartão de Crédito ${installments}x (${brand})`;
+  }
+  return `Mercado Pago (${methodId || typeId || 'Online'})`;
+}
+
+function isLocalPixPayment(p?: LocalPayment | null): boolean {
+  if (!p) return false;
+  const typeLower = String(p.paymentType || '').toLowerCase();
+  if (typeLower.includes('card')) return false;
+  const methodLower = String(p.paymentMethod || '').toLowerCase();
+  if (
+    methodLower.includes('cartão') ||
+    methodLower.includes('cartao') ||
+    methodLower.includes('crédito') ||
+    methodLower.includes('credito') ||
+    methodLower.includes('débito') ||
+    methodLower.includes('debito')
+  ) {
+    return false;
+  }
+  if (String(p.id || '').startsWith('card_st_') || String(p.externalReference || '').startsWith('card_st_')) {
+    return false;
+  }
+  return true;
 }
 
 function formatMpDateOfExpiration(ms: number): string {
@@ -2174,6 +2300,10 @@ async function finalizeApprovedPayment(params: {
   source?: string;
   amount: number;
   paymentMethod: string;
+  paymentType?: string;
+  paymentMethodId?: string;
+  paymentStatusDetail?: string;
+  installments?: number;
   dateApproved?: string;
   payer?: any;
   items?: any[];
@@ -2233,6 +2363,10 @@ async function finalizeApprovedPayment(params: {
         shippingServiceId: params.shippingServiceId,
         shippingCarrier: params.shippingCarrier,
         paymentMethod: params.paymentMethod,
+        paymentType: params.paymentType,
+        paymentMethodId: params.paymentMethodId,
+        paymentStatusDetail: params.paymentStatusDetail,
+        installments: params.installments,
         paymentId: canonicalId,
         total: Number(params.amount || 0),
       });
@@ -2261,6 +2395,7 @@ async function finalizeApprovedPayment(params: {
           paymentId: canonicalId,
           endToEndId: params.endToEndId,
           orderTotal: Number(params.amount || 0),
+          items: params.items || [],
           shippingAddress: params.shippingAddress,
         })) || undefined;
     } catch (raffleErr) {
@@ -2287,7 +2422,7 @@ async function finalizeApprovedPayment(params: {
         ...(resolvedUid ? { userId: String(resolvedUid) } : prev?.userId ? { userId: prev.userId } : {}),
         amount: Number(prev?.amount || params.amount || 0),
         status: 'approved',
-        statusDetail: 'accredited',
+        statusDetail: params.paymentStatusDetail || 'accredited',
         movedToOrders: Boolean(orderNumber),
         dateApproved: params.dateApproved || prev?.dateApproved || new Date().toISOString(),
         payer: prev?.payer || params.payer,
@@ -2296,6 +2431,9 @@ async function finalizeApprovedPayment(params: {
         shippingServiceId: prev?.shippingServiceId ?? params.shippingServiceId,
         shippingCarrier: prev?.shippingCarrier || params.shippingCarrier,
         paymentMethod: params.paymentMethod,
+        ...(params.paymentType || prev?.paymentType ? { paymentType: params.paymentType || prev?.paymentType } : {}),
+        ...(params.paymentMethodId || prev?.paymentMethodId ? { paymentMethodId: params.paymentMethodId || prev?.paymentMethodId } : {}),
+        ...(params.installments || prev?.installments ? { installments: params.installments || prev?.installments } : {}),
         orderId,
         orderNumber,
         blingOrderId,
@@ -2992,13 +3130,18 @@ app.get('/api/mercadopago/payment-status/:id', async (req: Request, res: Respons
       const matchedCtx = await findPendingPaymentForMpPayment(data);
       const pendingCtx = matchedCtx?.payment || (await loadPendingPaymentContext(id));
       const contextKeys = matchedCtx?.key && matchedCtx.key !== id ? [id, matchedCtx.key] : [id];
+      const resolvedMethod = pendingCtx?.paymentMethod || formatMpPaymentMethodLabel(data);
       const finalized = await finalizeApprovedPayment({
         canonicalPaymentId: data.id,
         pendingPaymentId: matchedCtx?.key || pendingCtx?.id,
         userId: pendingCtx?.userId || pendingCtx?.payer?.uid,
         contextKeys,
         amount: Number(pendingCtx?.amount || data.transaction_amount || 0),
-        paymentMethod: pendingCtx?.paymentMethod || 'Pix Instantâneo Mercado Pago',
+        paymentMethod: resolvedMethod,
+        paymentType: data.payment_type_id || pendingCtx?.paymentType,
+        paymentMethodId: data.payment_method_id || pendingCtx?.paymentMethodId,
+        paymentStatusDetail: data.status_detail,
+        installments: data.installments || pendingCtx?.installments,
         dateApproved: data.date_approved,
         payer: pendingCtx?.payer || data.payer,
         items: pendingCtx?.items || [],
@@ -3012,30 +3155,32 @@ app.get('/api/mercadopago/payment-status/:id', async (req: Request, res: Respons
     } else {
       const pendingCtx = await loadPendingPaymentContext(id);
       const mpStatusLower = String(data.status || '').toLowerCase();
+      const isPix = String(data.payment_method_id || '').toLowerCase() === 'pix' || isLocalPixPayment(pendingCtx);
       const isExpiredOrClosed =
         mpStatusLower === 'cancelled' ||
         mpStatusLower === 'rejected' ||
         mpStatusLower === 'expired' ||
-        (pendingCtx ? isLocalPaymentExpired(pendingCtx) : false);
+        (isPix && pendingCtx ? isLocalPaymentExpired(pendingCtx) : false);
 
       if (isExpiredOrClosed) {
-        if (pendingCtx && pendingCtx.status !== 'expired') {
+        const nextStatus = mpStatusLower === 'rejected' || mpStatusLower === 'cancelled' ? mpStatusLower : 'expired';
+        if (pendingCtx && pendingCtx.status !== nextStatus) {
           const expMs = resolveLocalPaymentExpiresAtMs(pendingCtx);
           await savePendingPaymentContext(id, {
             ...pendingCtx,
-            status: 'expired',
-            statusDetail: data.status_detail || 'expired_15m',
-            expiredAt: new Date().toISOString(),
-            ...(expMs > 0 ? { expiresAtMs: expMs, expiresAt: new Date(expMs).toISOString() } : {}),
+            status: nextStatus as LocalPayment['status'],
+            statusDetail: data.status_detail || (isPix ? 'expired_15m' : nextStatus),
+            ...(nextStatus === 'expired' ? { expiredAt: new Date().toISOString() } : {}),
+            ...(isPix && expMs > 0 ? { expiresAtMs: expMs, expiresAt: new Date(expMs).toISOString() } : {}),
           });
         }
         return res.json({
           success: true,
           approved: false,
-          expired: true,
+          expired: nextStatus === 'expired',
           id: data.id,
-          status: 'expired',
-          statusDetail: data.status_detail || 'expired_15m',
+          status: nextStatus,
+          statusDetail: data.status_detail || (isPix ? 'expired_15m' : nextStatus),
           dateApproved: data.date_approved,
         });
       }
@@ -3064,30 +3209,20 @@ app.get('/api/mercadopago/payment-status/:id', async (req: Request, res: Respons
 // 5. Checkout Transparente com Cartão de Crédito
 app.post('/api/mercadopago/process-card', async (req: Request, res: Response) => {
   try {
-    const {
-      token: clientToken,
+    const { 
+      token: clientToken, 
       cardData,
-      transactionAmount,
-      description,
-      installments = 1,
-      paymentMethodId,
+      transactionAmount, 
+      description, 
+      installments = 1, 
+      paymentMethodId, 
       payer,
       userId,
       items,
       shippingAddress,
       shippingServiceId,
-      shippingCarrier,
+      shippingCarrier
     } = req.body;
-
-    const numericAmount = Number(transactionAmount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-      return res.status(400).json({
-        success: false,
-        status: 'rejected',
-        statusDetail: 'invalid_transaction_amount',
-        error: 'Valor da compra inválido para processamento no cartão.',
-      });
-    }
 
     const resolvedUserId = String(userId || payer?.uid || '').trim() || undefined;
     let cardToken = clientToken;
@@ -3097,54 +3232,47 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
     if (!mpAccessToken) {
       return res.status(500).json({
         success: false,
-        error: 'MERCADO_PAGO_ACCESS_TOKEN não configurado nas variáveis de ambiente.',
+        error: 'MERCADO_PAGO_ACCESS_TOKEN não configurado nas variáveis de ambiente.'
       });
     }
 
+    // Se o frontend enviou dados do cartão, tokenizar no Mercado Pago
     if (!cardToken && cardData) {
       if (!mpPublicKey) {
         return res.status(500).json({
           success: false,
-          error: 'MERCADO_PAGO_PUBLIC_KEY não configurada nas variáveis de ambiente.',
+          error: 'MERCADO_PAGO_PUBLIC_KEY não configurada nas variáveis de ambiente.'
         });
       }
-      const cleanCardNum = String(cardData.cardNumber || '').replace(/\D/g, '');
-      const expMonth = parseInt(String(cardData.expirationMonth || ''), 10);
-      let expYear = String(cardData.expirationYear || '').trim();
+      const cleanCardNum = String(cardData.cardNumber).replace(/\D/g, '');
+      const expMonth = parseInt(String(cardData.expirationMonth), 10);
+      let expYear = String(cardData.expirationYear).trim();
       if (expYear.length === 2) expYear = `20${expYear}`;
 
-      const tokenRes = await fetch(
-        `${MERCADO_PAGO_API_BASE}/v1/card_tokens?public_key=${encodeURIComponent(mpPublicKey)}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            card_number: cleanCardNum,
-            expiration_month: expMonth,
-            expiration_year: parseInt(expYear, 10),
-            security_code: String(cardData.securityCode || '').trim(),
-            cardholder: {
-              name: (cardData.cardholderName || payer?.name || 'CLIENTE STREET STORE')
-                .toUpperCase()
-                .trim(),
-              identification: {
-                type: 'CPF',
-                number: String(cardData.cpf || payer?.cpf || '19119119100').replace(/\D/g, ''),
-              },
-            },
-          }),
-        }
-      );
+      const tokenRes = await fetch(`${MERCADO_PAGO_API_BASE}/v1/card_tokens?public_key=${encodeURIComponent(mpPublicKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          card_number: cleanCardNum,
+          expiration_month: expMonth,
+          expiration_year: parseInt(expYear, 10),
+          security_code: String(cardData.securityCode).trim(),
+          cardholder: {
+            name: (cardData.cardholderName || payer?.name || 'CLIENTE STREET STORE').toUpperCase().trim(),
+            identification: {
+              type: 'CPF',
+              number: String(cardData.cpf || payer?.cpf || '19119119100').replace(/\D/g, '')
+            }
+          }
+        })
+      });
 
       const tokenJson = await tokenRes.json();
       if (!tokenRes.ok || !tokenJson.id) {
-        console.error('[MP Card Token Error]', tokenJson);
+        console.error('Mercado Pago token generation failed:', tokenJson);
         return res.status(400).json({
           success: false,
-          error:
-            tokenJson.message ||
-            tokenJson.cause?.[0]?.description ||
-            'Dados do cartão inválidos. Verifique número, validade e CVV.',
+          error: tokenJson.message || tokenJson.cause?.[0]?.description || 'Dados do cartão inválidos. Verifique número, validade e CVV.'
         });
       }
       cardToken = tokenJson.id;
@@ -3154,14 +3282,16 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
       return res.status(400).json({ success: false, error: 'Token do cartão não gerado' });
     }
 
-    const email =
-      payer?.email && payer.email.includes('@') ? payer.email : 'streetstore364@gmail.com';
+    const email = (payer?.email && payer.email.includes('@')) 
+      ? payer.email 
+      : 'streetstore364@gmail.com';
     const fullName = (payer?.name && payer.name.trim()) || 'Cliente Street Store';
     const nameParts = fullName.trim().split(' ');
     const firstName = nameParts[0] || 'Cliente';
     const lastName = nameParts.slice(1).join(' ') || 'Street';
     const cleanCpf = String(payer?.cpf || cardData?.cpf || '19119119100').replace(/\D/g, '');
 
+    // Identificar bandeira automaticamente se não enviada
     let methodId = paymentMethodId;
     if (!methodId && cardData?.cardNumber) {
       const firstDigit = String(cardData.cardNumber).replace(/\D/g, '').charAt(0);
@@ -3169,143 +3299,153 @@ app.post('/api/mercadopago/process-card', async (req: Request, res: Response) =>
       if (firstDigit === '4') methodId = 'visa';
       else if (firstDigit === '5') methodId = 'master';
       else if (['34', '37'].includes(firstTwo)) methodId = 'amex';
+      else methodId = 'visa';
     }
 
-    const paymentPayload: Record<string, any> = {
+    const externalReference = `card_st_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+
+    const paymentPayload = {
       token: cardToken,
-      transaction_amount: parseFloat(numericAmount.toFixed(2)),
+      transaction_amount: parseFloat(Number(transactionAmount).toFixed(2)),
       description: description || 'Street Store - Pedido Streetwear Oficial',
       installments: Number(installments) || 1,
+      payment_method_id: methodId || 'visa',
+      external_reference: externalReference,
       payer: {
         email,
         first_name: firstName,
         last_name: lastName,
         identification: {
           type: 'CPF',
-          number: cleanCpf,
-        },
+          number: cleanCpf
+        }
       },
       statement_descriptor: 'STREET STORE',
-      notification_url: resolveMercadoPagoNotificationUrl(req),
+      notification_url: resolveMercadoPagoNotificationUrl(req)
     };
-
-    if (methodId) {
-      paymentPayload.payment_method_id = methodId;
-    }
 
     const idempotencyKey = `card-${Date.now()}-${Math.floor(Math.random() * 1000000)}`;
 
     const mpRes = await fetch(`${MERCADO_PAGO_API_BASE}/v1/payments`, {
       method: 'POST',
       headers: {
-        Authorization: `Bearer ${mpAccessToken}`,
+        'Authorization': `Bearer ${mpAccessToken}`,
         'Content-Type': 'application/json',
-        'X-Idempotency-Key': idempotencyKey,
+        'X-Idempotency-Key': idempotencyKey
       },
-      body: JSON.stringify(paymentPayload),
+      body: JSON.stringify(paymentPayload)
     });
 
     const paymentResult = await mpRes.json();
 
     if (!mpRes.ok) {
-      console.error('[MP Card API Error]', {
-        httpStatus: mpRes.status,
-        status: paymentResult.status,
-        statusDetail: paymentResult.status_detail,
-        cause: paymentResult.cause,
-      });
+      console.error('Mercado Pago card payment failed:', paymentResult);
       return res.status(mpRes.status).json({
         success: false,
         status: paymentResult.status || 'rejected',
         statusDetail: paymentResult.status_detail,
-        error:
-          paymentResult.message ||
-          paymentResult.cause?.[0]?.description ||
-          'Erro ao processar cartão no Mercado Pago',
-        details: paymentResult,
+        error: paymentResult.message || paymentResult.cause?.[0]?.description || 'Erro ao processar cartão no Mercado Pago',
+        details: paymentResult
       });
     }
 
-    const resolvedMethodId = String(paymentResult.payment_method_id || methodId || 'card').trim();
-    const resolvedPaymentType = String(paymentResult.payment_type_id || '').trim().toLowerCase();
-    const isDebitTransaction =
-      resolvedPaymentType === 'debit_card' || resolvedMethodId.includes('debit');
-    const formattedCardMethod = isDebitTransaction
-      ? `Cartão de Débito ${Number(installments) || 1}x (${resolvedMethodId})`
-      : `Cartão de Crédito ${Number(installments) || 1}x (${resolvedMethodId})`;
+    // Sync order on card approval & register in Bling ERP + PS5 Raffle if connected
+    let orderNumber: string | undefined = undefined;
+    let orderId: number | undefined = undefined;
+    let raffleTicketCode: string | undefined = undefined;
 
-    if (isDebitTransaction) {
-      return res.status(400).json({
-        success: false,
-        status: 'rejected',
-        statusDetail: 'debit_not_allowed',
-        error:
-          'Esta opção aceita apenas cartão de crédito. Utilize um cartão de crédito ou Pix.',
-      });
-    }
+    const resolvedAmount = parseFloat(Number(paymentResult.transaction_amount || transactionAmount || 0).toFixed(2));
+    const resolvedMethodId = String(paymentResult.payment_method_id || methodId || 'card');
+    const resolvedTypeId = String(paymentResult.payment_type_id || (resolvedMethodId.startsWith('deb') ? 'debit_card' : 'credit_card'));
+    const resolvedInstallments = Math.max(1, Number(paymentResult.installments || installments || 1));
+    const resolvedPaymentMethod = formatMpPaymentMethodLabel(
+      {
+        payment_type_id: resolvedTypeId,
+        payment_method_id: resolvedMethodId,
+        installments: resolvedInstallments,
+      },
+      resolvedInstallments
+    );
+    const cardPayer = {
+      ...(resolvedUserId ? { uid: resolvedUserId } : {}),
+      name: fullName,
+      email,
+      phone: payer?.phone,
+      cpf: cleanCpf,
+    };
+
+    console.log(
+      `[Card Checkout] Retorno MP paymentId=${paymentResult.id} status=${paymentResult.status} detail=${paymentResult.status_detail} type=${resolvedTypeId} method=${resolvedMethodId} amount=${resolvedAmount}`
+    );
 
     if (paymentResult.status === 'approved') {
-      const cardContextPayload = {
-        ...(resolvedUserId ? { uid: resolvedUserId } : {}),
-        name: fullName,
-        email,
-        phone: payer?.phone,
-        cpf: cleanCpf,
-      };
-
       const finalized = await finalizeApprovedPayment({
         canonicalPaymentId: paymentResult.id,
+        contextKeys: [String(paymentResult.id), externalReference],
         userId: resolvedUserId,
-        contextKeys: [paymentResult.id],
-        amount: parseFloat(
-          Number(paymentResult.transaction_amount ?? numericAmount).toFixed(2)
-        ),
-        paymentMethod: formattedCardMethod,
+        amount: resolvedAmount,
+        paymentMethod: resolvedPaymentMethod,
+        paymentType: resolvedTypeId,
+        paymentMethodId: resolvedMethodId,
+        paymentStatusDetail: paymentResult.status_detail,
+        installments: resolvedInstallments,
         dateApproved: paymentResult.date_approved,
-        payer: cardContextPayload,
+        payer: cardPayer,
         items: items || [],
         shippingAddress,
         shippingServiceId,
         shippingCarrier,
       });
-
-      return res.json({
-        success: true,
-        paymentId: paymentResult.id,
-        status: paymentResult.status,
-        statusDetail: paymentResult.status_detail,
-        amount: paymentResult.transaction_amount,
-        installments: paymentResult.installments,
-        paymentMethodId: paymentResult.payment_method_id,
-        paymentTypeId: paymentResult.payment_type_id,
-        dateApproved: paymentResult.date_approved,
-        orderNumber: finalized.orderNumber,
-        orderId: finalized.orderId,
-        blingOrderId: finalized.blingOrderId,
-        blingSyncStatus: finalized.blingSyncStatus,
-        raffleTicketCode: finalized.raffleTicketCode,
+      orderNumber = finalized.orderNumber;
+      orderId = finalized.orderId;
+      raffleTicketCode = finalized.raffleTicketCode;
+    } else if (paymentResult.status === 'in_process' || paymentResult.status === 'pending') {
+      // Persist pending card context so webhook/polling can finalize order + Bling sync on later approval
+      await savePendingPaymentContext(paymentResult.id, {
+        id: String(paymentResult.id),
+        mpPaymentId: String(paymentResult.id),
+        externalReference,
+        userId: resolvedUserId,
+        amount: resolvedAmount,
+        status: 'pending',
+        statusDetail: String(paymentResult.status_detail || paymentResult.status),
+        createdAt: Date.now(),
+        payer: cardPayer,
+        items: items || [],
+        shippingAddress,
+        shippingServiceId,
+        shippingCarrier,
+        paymentMethod: resolvedPaymentMethod,
+        paymentType: resolvedTypeId,
+        paymentMethodId: resolvedMethodId,
+        installments: resolvedInstallments,
       });
+      console.log(
+        `[Card Checkout] Contexto pendente salvo para cartão em análise paymentId=${paymentResult.id} (${resolvedPaymentMethod}).`
+      );
     }
 
-    console.warn('[MP Card Non-Approved]', {
+    return res.json({
+      success: true,
       paymentId: paymentResult.id,
       status: paymentResult.status,
       statusDetail: paymentResult.status_detail,
+      amount: resolvedAmount,
+      installments: resolvedInstallments,
+      paymentMethodId: resolvedMethodId,
+      paymentTypeId: resolvedTypeId,
+      paymentMethodLabel: resolvedPaymentMethod,
+      dateApproved: paymentResult.date_approved,
+      orderNumber,
+      orderId,
+      raffleTicketCode
     });
 
-    return res.status(400).json({
-      success: false,
-      paymentId: paymentResult.id,
-      status: 'rejected',
-      statusDetail: String(paymentResult.status_detail || paymentResult.status || 'not_approved'),
-      error:
-        'Pagamento não aprovado na hora. Verifique o cartão, tente outro cartão de crédito ou pague via Pix com 5% de desconto.',
-    });
   } catch (error: any) {
-    console.error('[MP Card Exception]', error);
+    console.error('Error processing transparent card payment:', error);
     return res.status(500).json({
       success: false,
-      error: error.message || 'Erro interno ao processar pagamento com cartão',
+      error: error.message || 'Erro interno ao processar pagamento com cartão'
     });
   }
 });
@@ -3325,6 +3465,7 @@ async function processPs5RaffleEntry(params: {
   cityState?: string;
   createdAt?: number;
   orderTotal: number;
+  items?: any[];
   shippingAddress?: any;
 }): Promise<string | null> {
   try {
@@ -3332,7 +3473,11 @@ async function processPs5RaffleEntry(params: {
       return null;
     }
     const total = Number(params.orderTotal || 0);
-    if (total < 8) {
+    if (total <= 0) {
+      return null;
+    }
+    if (!isOrderEligibleForPs5Raffle(params.items)) {
+      console.log(`[PS5 Raffle] Pedido ignorado (apenas chaveiro) para pagamento ${params.paymentId}.`);
       return null;
     }
     if (!hasFirebaseAdminEnv()) {
@@ -3654,14 +3799,8 @@ app.post('/api/raffle/ps5/admin/manual-entry', async (req: Request, res: Respons
         ? existingByE2E.docs[0]
         : null;
 
-    const orderRes = await createStoreOrder({
-      customer: {
-        name: cleanName,
-        email: resolvedEmail,
-        phone: customerPhone ? String(customerPhone) : undefined,
-        cpf: customerCpf ? String(customerCpf) : undefined,
-      },
-      items: Array.isArray(items) && items.length > 0
+    const resolvedItems =
+      Array.isArray(items) && items.length > 0
         ? items
         : [
             {
@@ -3670,7 +3809,16 @@ app.post('/api/raffle/ps5/admin/manual-entry', async (req: Request, res: Respons
               price: numericTotal,
               quantity: 1,
             },
-          ],
+          ];
+
+    const orderRes = await createStoreOrder({
+      customer: {
+        name: cleanName,
+        email: resolvedEmail,
+        phone: customerPhone ? String(customerPhone) : undefined,
+        cpf: customerCpf ? String(customerCpf) : undefined,
+      },
+      items: resolvedItems,
       shippingAddress,
       paymentMethod: resolvedChannel,
       paymentId: canonicalPaymentId,
@@ -3696,12 +3844,12 @@ app.post('/api/raffle/ps5/admin/manual-entry', async (req: Request, res: Respons
       });
     }
 
-    if (numericTotal < 8) {
+    if (!isOrderEligibleForPs5Raffle(resolvedItems)) {
       return res.status(400).json({
         success: false,
         orderId: orderRes.id,
         orderNumber: orderRes.number,
-        error: 'Pedido registrado, mas valor total é inferior a R$ 8,00 (não elegível ao sorteio do PS5).'
+        error: 'Pedido registrado, mas compras contendo apenas chaveiro não são elegíveis ao sorteio do PS5.'
       });
     }
 
@@ -3717,6 +3865,7 @@ app.post('/api/raffle/ps5/admin/manual-entry', async (req: Request, res: Respons
       cityState: cityState ? String(cityState) : undefined,
       createdAt: timestampMs,
       orderTotal: numericTotal,
+      items: resolvedItems,
       shippingAddress,
     });
 
@@ -3855,11 +4004,11 @@ app.post(['/api/webhooks/mercadopago', '/api/mercadopago/webhook'], async (req: 
           const contextKeys = matchedCtx?.key && matchedCtx.key !== String(paymentId)
             ? [String(paymentId), matchedCtx.key]
             : [String(paymentId)];
-          const methodLabel =
-            pendingCtx?.paymentMethod ||
-            (mpData.payment_method_id === 'pix'
-              ? 'Pix Instantâneo Mercado Pago'
-              : `Mercado Pago (${mpData.payment_method_id || 'Online'})`);
+          const methodLabel = pendingCtx?.paymentMethod || formatMpPaymentMethodLabel(mpData);
+
+          console.log(
+            `[Mercado Pago Webhook] Pagamento aprovado ID=${mpData.id} type=${mpData.payment_type_id || 'n/d'} method=${mpData.payment_method_id || 'n/d'} label="${methodLabel}"`
+          );
 
           await finalizeApprovedPayment({
             canonicalPaymentId: mpData.id,
@@ -3868,6 +4017,10 @@ app.post(['/api/webhooks/mercadopago', '/api/mercadopago/webhook'], async (req: 
             contextKeys,
             amount: Number(pendingCtx?.amount || mpData.transaction_amount || 0),
             paymentMethod: methodLabel,
+            paymentType: mpData.payment_type_id || pendingCtx?.paymentType,
+            paymentMethodId: mpData.payment_method_id || pendingCtx?.paymentMethodId,
+            paymentStatusDetail: mpData.status_detail,
+            installments: mpData.installments || pendingCtx?.installments,
             dateApproved: mpData.date_approved,
             payer: pendingCtx?.payer || mpData.payer,
             items: pendingCtx?.items || [],

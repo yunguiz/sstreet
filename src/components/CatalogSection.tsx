@@ -6,7 +6,8 @@ import { Product, ProductCategory, ProductSubcategory } from '../types';
 import { ProductCard } from './ProductCard';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { cleanDescription } from '../lib/cleanHtml';
-import { filterVisibleProducts } from '../lib/hiddenProducts';
+import { filterVisibleProducts, isAlwaysVisibleCatalogItem } from '../lib/hiddenProducts';
+import { resolveEffectiveProductPricing } from '../lib/promoPricing';
 import { matchesBrandFilter } from '../data/brands';
 import {
   detectColorFromText,
@@ -70,9 +71,17 @@ function mapFirestoreDocToProduct(docId: string, data: Record<string, unknown>):
   );
 
   const rawPrice = Number(data.preco ?? data.price ?? 0);
-  const price = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 99.9;
+  const safeBasePrice = Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 99.9;
+  const pricing = resolveEffectiveProductPricing(
+    { name, category, subcategory },
+    safeBasePrice,
+    1.25
+  );
+  const price = pricing.price;
   const rawOriginal = Number(data.originalPrice ?? 0);
-  const originalPrice = Number.isFinite(rawOriginal) && rawOriginal > price ? rawOriginal : Math.round(price * 1.25);
+  const originalPrice = pricing.promoApplied
+    ? pricing.originalPrice
+    : (Number.isFinite(rawOriginal) && rawOriginal > price ? rawOriginal : pricing.originalPrice);
 
   const variacoesEntries =
     data.variacoes && typeof data.variacoes === 'object' && !Array.isArray(data.variacoes)
@@ -98,7 +107,7 @@ function mapFirestoreDocToProduct(docId: string, data: Record<string, unknown>):
           return {
             id: Number(v.blingId || 0) || 0,
             sku: String(v.codigo || ''),
-            price: Number(v.preco || price) || price,
+            price: pricing.promoApplied ? price : (Number(v.preco || price) || price),
             stock: Math.max(0, Number(v.estoque ?? 0) || 0),
             size: sortSizes([rawSize])[0] || 'Tamanho Único',
             ...(rawColor ? { color: rawColor } : {}),
@@ -124,8 +133,9 @@ function mapFirestoreDocToProduct(docId: string, data: Record<string, unknown>):
   const images = sortPreferredProductImages(docImagens, docImages, fallbackCover);
 
   const inStockVariants = (variantsList || []).filter((v) => v.stock > 0);
+  const metaVariants = inStockVariants.length > 0 ? inStockVariants : (variantsList || []);
   const activeVariantSizes = sortSizes(
-    inStockVariants.map((v) => v.size || '').filter(Boolean)
+    metaVariants.map((v) => v.size || '').filter(Boolean)
   );
   const rawSizes = Array.isArray(data.tamanhos)
     ? data.tamanhos
@@ -249,14 +259,14 @@ export function CatalogSection({
           const data = docSnap.data() as Record<string, unknown>;
           if (data?.ativo === false) return;
           const prod = mapFirestoreDocToProduct(docSnap.id, data);
-          if ((prod.stockCount ?? 0) > 0) {
+          if ((prod.stockCount ?? 0) > 0 || isAlwaysVisibleCatalogItem(prod)) {
             mapped.push(prod);
           }
         });
         mapped.sort((a, b) => getNumericBlingId(b) - getNumericBlingId(a));
         const visibleSorted = filterVisibleProducts<Product>(mapped).map((p, idx) => ({
           ...p,
-          tag: p.tag || (idx < 16 ? 'NOVO DROP' : null),
+          tag: (p.stockCount ?? 0) <= 0 ? null : (p.tag || (idx < 16 ? 'NOVO DROP' : null)),
         }));
         setFirestoreProducts(visibleSorted);
         setIsLoadingFirestore(false);
@@ -333,7 +343,9 @@ export function CatalogSection({
   ];
 
   const filteredProducts = useMemo(() => {
-    let list = catalogSourceProducts.filter(p => (p.stockCount ?? 0) > 0);
+    let list = catalogSourceProducts.filter(
+      p => (p.stockCount ?? 0) > 0 || isAlwaysVisibleCatalogItem(p)
+    );
 
     // Filter by brand name & aliases if active
     if (brandFilter) {

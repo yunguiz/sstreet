@@ -19,9 +19,9 @@ import {
   Loader2,
   QrCode
 } from 'lucide-react';
+import { TrackedOrder, trackOrder, getMyOrders, requestOrderReturn } from '../services/catalog';
 import { CustomerProfile } from '../services/auth';
 import { confirmPixPayment, getPaymentStatus } from '../services/mercadopago';
-import { TrackedOrder, trackOrder, requestOrderReturn } from '../services/shipping';
 
 interface OrderTrackingModalProps {
   isOpen: boolean;
@@ -45,10 +45,21 @@ function getOrderPixExpiresAtMs(order: TrackedOrder): number {
 }
 
 function isOrderUnpaidPix(order: TrackedOrder): boolean {
-  return (
-    order.paymentStatus === 'pending' &&
-    (Boolean(order.pendingPaymentId) || String(order.paymentMethod || '').toLowerCase().includes('pix'))
-  );
+  if (order.paymentStatus !== 'pending') return false;
+  const methodLower = String(order.paymentMethod || '').toLowerCase();
+  const isCard =
+    methodLower.includes('cartão') ||
+    methodLower.includes('cartao') ||
+    methodLower.includes('crédito') ||
+    methodLower.includes('credito') ||
+    methodLower.includes('débito') ||
+    methodLower.includes('debito') ||
+    methodLower.includes('credit_card') ||
+    methodLower.includes('debit_card') ||
+    methodLower.includes('prepaid_card') ||
+    String(order.pendingPaymentId || '').toLowerCase().startsWith('card_st_');
+  if (isCard) return false;
+  return Boolean(order.pendingPaymentId) || methodLower.includes('pix');
 }
 
 function isOrderActiveForDisplay(order: TrackedOrder, nowMs: number): boolean {
@@ -116,30 +127,15 @@ export function OrderTrackingModal({
     setReturnProtocol(null);
 
     try {
-      const lookupQuery = String(currentUser?.email || currentUser?.phone || '').trim();
-      if (!lookupQuery) {
+      const res = await getMyOrders();
+      if (res.success && Array.isArray(res.orders)) {
+        const now = Date.now();
+        setNowMs(now);
+        setOrders(res.orders.filter((o) => isOrderActiveForDisplay(o, now)));
+      } else {
         setOrders([]);
-        return;
+        if (res.error) setErrorMessage(res.error);
       }
-
-      const res: any = await trackOrder(lookupQuery);
-      const rawOrders = Array.isArray(res)
-        ? res
-        : Array.isArray(res?.orders)
-          ? res.orders
-          : res?.order
-            ? [res.order]
-            : res?.success && res?.orderNumber
-              ? [res]
-              : [];
-
-      const now = Date.now();
-      setNowMs(now);
-      setOrders(
-        rawOrders
-          .map((item: any) => (item?.order ? item.order : item) as TrackedOrder)
-          .filter((o: TrackedOrder) => Boolean(o) && isOrderActiveForDisplay(o, now))
-      );
     } catch {
       setOrders([]);
       setErrorMessage('Erro ao carregar os pedidos da sua conta. Tente novamente em instantes.');
@@ -230,25 +226,12 @@ export function OrderTrackingModal({
         res.success && Array.isArray(res.orders)
           ? res.orders.filter((o) => isOrderActiveForDisplay(o, now))
           : [];
-
-      const filteredOrders = currentUser
-        ? activeOrders.filter((o) => {
-            const sameUid = Boolean(currentUser.uid && (o as any).userId === currentUser.uid);
-            const sameEmail = Boolean(
-              currentUser.email &&
-                o.customer?.email &&
-                o.customer.email.trim().toLowerCase() === currentUser.email.trim().toLowerCase()
-            );
-            return sameUid || sameEmail;
-          })
-        : activeOrders;
-
-      if (filteredOrders.length > 0) {
-        setOrders(filteredOrders);
+      if (activeOrders.length > 0) {
+        setOrders(activeOrders);
       } else {
         setOrders([]);
         setErrorMessage(
-          'Nenhum pedido desta conta foi encontrado com esses dados. Verifique o número do pedido, e-mail ou CPF da sua conta.'
+          'Nenhum pedido encontrado com esses dados. Verifique o número do pedido (ex: #1001), e-mail ou CPF usado na compra.'
         );
       }
     } catch {

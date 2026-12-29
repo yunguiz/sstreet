@@ -114,7 +114,7 @@ export function Ps5RaffleSection({
                 <span>Como funciona a participação</span>
               </div>
               <h2 className="text-xl sm:text-2xl font-oswald font-bold text-white uppercase tracking-wide leading-tight">
-                Ganhe 1 bilhete automático em compras 
+                Ganhe 1 bilhete automático em qualquer compra no site (exceto chaveiro)
               </h2>
               <p className="text-xs sm:text-sm text-zinc-300 leading-relaxed">
                 Ao aprovar seu Pix ou Cartão na hora, o sistema gera seu código exclusivo{' '}
@@ -261,7 +261,7 @@ export function Ps5RaffleSection({
             <span aria-hidden="true" className="text-zinc-600">·</span>
             <span className="text-[#22D3EE]">Edição Miami Sunset</span>
             <span aria-hidden="true" className="text-zinc-600">·</span>
-            <span>Qualquer Compra No site</span>
+            <span>Qualquer compra (exceto chaveiro)</span>
           </div>
 
           <h2 className="text-4xl sm:text-5xl lg:text-6xl font-bebas tracking-wide text-white uppercase leading-[0.96] text-balance">
@@ -272,8 +272,8 @@ export function Ps5RaffleSection({
           </h2>
 
           <p className="text-sm sm:text-base text-zinc-300 max-w-2xl mx-auto leading-relaxed">
-            Vista a autoridade do streetwear e entre direto na corrida pelo console de nova geração junto com a energia de Miami. Cada compra confirmada{' '}
-            <strong className="text-white font-semibold">garante seu bilhete oficial automaticamente</strong> 
+            Vista a autoridade do streetwear e entre direto na corrida pelo console de nova geração junto com a energia de Miami. Qualquer compra confirmada no site{' '}
+            <strong className="text-white font-semibold">(exceto chaveiro)</strong> garante seu bilhete oficial automaticamente.
           </p>
         </div>
 
@@ -389,7 +389,7 @@ export function Ps5RaffleSection({
                 </p>
               </div>
               <div className="pt-2 border-t border-zinc-800/80 flex items-center justify-between text-xs text-zinc-300">
-                <span>Bilhete único por compra &ge;</span>
+                <span>Bilhete único por compra (exceto chaveiro)</span>
                 <span className="text-[#FF8E53] font-semibold">Edição Especial</span>
               </div>
             </div>
@@ -402,9 +402,9 @@ export function Ps5RaffleSection({
             <span className="text-xs font-bold text-[#FF8E53] uppercase tracking-wider block">
               01. Escolha suas peças
             </span>
-            <h4 className="text-sm font-bold text-white">Monte seu kit e participe</h4>
+            <h4 className="text-sm font-bold text-white">Qualquer compra no site (exceto chaveiro)</h4>
             <p className="text-xs text-zinc-400 leading-relaxed">
-              Válido para qualquer camiseta, moletom, cargo, sneaker ou acessório do catálogo oficial.
+              Válido para qualquer camiseta, moletom, cargo, sneaker ou acessório do catálogo oficial (exceto compras apenas de chaveiro).
             </p>
           </div>
 

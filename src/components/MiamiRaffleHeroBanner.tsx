@@ -76,8 +76,9 @@ export function MiamiRaffleHeroBanner({ onOpenRafflePage }: MiamiRaffleHeroBanne
               <div className="flex flex-wrap items-center gap-2 text-xs font-semibold tracking-wide text-zinc-300">
                 <span className="text-[#FF8E53] font-bold uppercase tracking-wider">Sorteio Oficial</span>
                 <span aria-hidden="true" className="text-zinc-600">·</span>
+                <span className="text-[#22D3EE]">Edição Miami Sunset</span>
                 <span aria-hidden="true" className="text-zinc-600">·</span>
-                <span>A partir de qualquer valor</span>
+                <span>Qualquer compra (exceto chaveiro)</span>
               </div>
 
               <h2 className="text-3xl sm:text-4xl lg:text-5xl font-bebas tracking-wide uppercase leading-[0.98] text-white max-w-2xl text-balance">
@@ -89,7 +90,7 @@ export function MiamiRaffleHeroBanner({ onOpenRafflePage }: MiamiRaffleHeroBanne
               </h2>
 
               <p className="text-sm sm:text-[15px] text-zinc-300 max-w-xl leading-relaxed">
-                Cada pedido a partir de <strong className="text-white font-semibold">qualquer valor</strong> gera
+                Qualquer pedido no site <strong className="text-white font-semibold">(exceto chaveiro)</strong> gera
                 automaticamente seu bilhete exclusivo. Clima Vice direto para o seu setup.
               </p>
 

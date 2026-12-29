@@ -199,21 +199,14 @@ export function CartDrawer({
   const [pixCopied, setPixCopied] = useState(false);
   const [pixRemainingSec, setPixRemainingSec] = useState<number>(15 * 60);
   const [paymentApproved, setPaymentApproved] = useState(false);
-const [approvedPaymentDetails, setApprovedPaymentDetails] = useState<{
-  id?: string | number;
-  amount?: number;
-  method?: string;
-  orderNumber?: string;
-  customerEmail?: string;
-  raffleTicketCode?: string;
-} | null>(null);
-
-const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
-  paymentId?: string | number;
-  amount?: number;
-  statusDetail?: string;
-  customerEmail?: string;
-} | null>(null);
+  const [approvedPaymentDetails, setApprovedPaymentDetails] = useState<{
+    id?: string | number;
+    amount?: number;
+    method?: string;
+    orderNumber?: string;
+    customerEmail?: string;
+    raffleTicketCode?: string;
+  } | null>(null);
 
   const pollIntervalRef = useRef<any>(null);
 
@@ -475,8 +468,8 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
     e.preventDefault();
     const code = couponCode.trim().toUpperCase();
     if (code === 'PRIMEIRACOMPRA') {
-      setAppliedDiscount(5);
-      setCouponMessage('Cupom de primeira compra aplicado! 5% de desconto!');
+      setAppliedDiscount(10);
+      setCouponMessage('Cupom de primeira compra aplicado! 10% de desconto!');
     } else {
       setAppliedDiscount(0);
       setCouponMessage('Cupom inválido ou expirado.');
@@ -567,19 +560,17 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
           ? `${selectedShippingOption.company.name} ${selectedShippingOption.name}`
           : 'Melhor Envio';
 
-     const res = await processTransparentCardPayment({
+      const res = await processTransparentCardPayment({
         userId: currentUser?.uid,
         token: cardTokenId,
-        cardData: !cardTokenId
-          ? {
-              cardNumber: cleanNum,
-              cardholderName: cardholderName.toUpperCase().trim(),
-              expirationMonth: expParts[0],
-              expirationYear: expParts[1],
-              securityCode: cardCvv,
-              cpf: cleanCpf,
-            }
-          : undefined,
+        cardData: !cardTokenId ? {
+          cardNumber: cleanNum,
+          cardholderName: cardholderName.toUpperCase().trim(),
+          expirationMonth: expParts[0],
+          expirationYear: expParts[1],
+          securityCode: cardCvv,
+          cpf: cleanCpf
+        } : undefined,
         transactionAmount: total,
         installments,
         paymentMethodId: brand !== 'unknown' ? brand : 'visa',
@@ -588,7 +579,7 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
           name: customerName || cardholderName,
           email: customerEmail,
           cpf: cleanCpf,
-          phone: customerPhone,
+          phone: customerPhone
         },
         items: items.map((it) => {
           const matchedVariant =
@@ -611,48 +602,36 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
             selectedSize: it.selectedSize,
             selectedColor: it.selectedColor,
             variantId: matchedVariant?.id,
-            image: it.product.images?.[0],
+            image: it.product.images?.[0]
           };
         }),
-        shippingAddress: !isPickup
-          ? {
-              street: shippingAddress.street.trim(),
-              number: shippingAddress.number.trim(),
-              complement: shippingAddress.complement.trim(),
-              neighborhood: shippingAddress.neighborhood.trim(),
-              city: shippingAddress.city.trim(),
-              state: shippingAddress.state.trim().toUpperCase(),
-              zip: cleanCep,
-            }
-          : undefined,
+        shippingAddress: !isPickup ? {
+          street: shippingAddress.street.trim(),
+          number: shippingAddress.number.trim(),
+          complement: shippingAddress.complement.trim(),
+          neighborhood: shippingAddress.neighborhood.trim(),
+          city: shippingAddress.city.trim(),
+          state: shippingAddress.state.trim().toUpperCase(),
+          zip: cleanCep
+        } : undefined,
         shippingServiceId: !isPickup ? selectedShippingOption?.id : undefined,
-        shippingCarrier: resolvedCarrier,
+        shippingCarrier: resolvedCarrier
       });
 
       if (res.success && (res.status === 'approved' || res.statusDetail === 'accredited')) {
-        let ticketCode = res.raffleTicketCode;
-
-        if (!ticketCode && res.paymentId) {
-          try {
-            const statusCheck = await getPaymentStatus(res.paymentId);
-            if (statusCheck?.raffleTicketCode) {
-              ticketCode = statusCheck.raffleTicketCode;
-            }
-          } catch {
-            // ignora falha secundária de consulta do bilhete
-          }
-        }
-
-        setErrorMessage(null);
-        setReviewPaymentDetails(null);
+        const resolvedMethodLabel =
+          res.paymentMethodLabel ||
+          (res.paymentTypeId === 'debit_card'
+            ? 'Cartão de Débito'
+            : `Cartão de Crédito ${installments}x sem juros`);
         setPaymentApproved(true);
         setApprovedPaymentDetails({
           id: res.orderNumber || res.paymentId,
           amount: total,
-          method: `Cartão de Crédito ${installments}x sem juros`,
+          method: resolvedMethodLabel,
           orderNumber: res.orderNumber,
           customerEmail: customerEmail,
-          raffleTicketCode: ticketCode,
+          raffleTicketCode: res.raffleTicketCode
         });
         window.dispatchEvent(new CustomEvent('streetstore:raffle-updated'));
         window.dispatchEvent(new CustomEvent('streetstore:orders-updated'));
@@ -660,27 +639,18 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
           particleCount: 130,
           spread: 110,
           origin: { y: 0.6 },
-          colors: ['#009EE3', '#E50914', '#00FF66', '#FFFFFF'],
+          colors: ['#009EE3', '#E50914', '#00FF66', '#FFFFFF']
         });
-      } else if (
-        res.status === 'in_process' ||
-        res.status === 'pending' ||
-        res.status === 'authorized'
-      ) {
-        setErrorMessage(null);
-        setPaymentApproved(false);
-        setApprovedPaymentDetails(null);
-        setReviewPaymentDetails({
-          paymentId: res.paymentId,
+      } else if (res.status === 'in_process' || res.status === 'pending') {
+        setPaymentApproved(true);
+        setApprovedPaymentDetails({
+          id: res.paymentId,
           amount: total,
-          statusDetail: String(res.statusDetail || res.status),
-          customerEmail: customerEmail,
+          method: res.paymentMethodLabel ? `${res.paymentMethodLabel} (em análise)` : 'Cartão em Análise de Segurança',
+          customerEmail: customerEmail
         });
-        window.dispatchEvent(new CustomEvent('streetstore:orders-updated'));
       } else {
-        setPaymentApproved(false);
-        setReviewPaymentDetails(null);
-
+        // Human-friendly error translation
         let msg = res.error || 'Não foi possível processar o cartão no momento.';
         if (res.statusDetail === 'cc_rejected_bad_filled_security_code') {
           msg = 'Código de segurança (CVV) inválido. Verifique os 3 dígitos no verso.';
@@ -691,19 +661,17 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
         } else if (res.statusDetail === 'cc_rejected_call_for_authorize') {
           msg = 'Ligue para a operadora do seu cartão para autorizar a transação.';
         } else if (res.statusDetail === 'cc_rejected_high_risk') {
-          msg =
-            'Transação recusada pelo sistema antifraude do emissor. Experimente pagar via Pix com 5% de desconto imediato!';
+          msg = 'Transação recusada pelo sistema antifraude do emissor. Experimente pagar via Pix com 5% de desconto imediato!';
         }
         setErrorMessage(msg);
       }
     } catch (err: any) {
-      setPaymentApproved(false);
-      setReviewPaymentDetails(null);
       setErrorMessage(err.message || 'Erro de conexão com o gateway de pagamento.');
     } finally {
       setIsProcessing(false);
     }
   };
+
   // Generate Transparent Pix directly in drawer (100% in-app, ZERO redirects)
   const handleGeneratePix = async () => {
     setErrorMessage(null);
@@ -964,7 +932,7 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
                       {approvedPaymentDetails.raffleTicketCode}
                     </div>
                     <p className="text-[11px] text-zinc-300 leading-relaxed">
-                      Sua compra atendeu aos requisitos (≥ R$ 150,00). Você está concorrendo ao PlayStation 5!
+                      Qualquer compra no site (exceto chaveiro) garante seu bilhete. Você está concorrendo ao PlayStation 5!
                     </p>
                   </div>
                 )}
@@ -1156,76 +1124,7 @@ const [reviewPaymentDetails, setReviewPaymentDetails] = useState<{
                   </div>
                 </div>
               </div>
-            ) : reviewPaymentDetails ? (
-  <div className="py-8 text-center space-y-4">
-    <div className="w-16 h-16 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/40 flex items-center justify-center mx-auto">
-      <Clock className="w-8 h-8" />
-    </div>
 
-    <div>
-      <span className="inline-block px-3 py-1 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30 text-xs font-bold mb-2">
-        PAGAMENTO EM ANÁLISE DE SEGURANÇA
-      </span>
-      <h3 className="text-xl font-black text-white uppercase font-oswald tracking-wide">
-        Transação #{reviewPaymentDetails.paymentId || 'PENDENTE'} em Análise
-      </h3>
-      <p className="text-xs text-zinc-300 mt-1.5 max-w-sm mx-auto leading-relaxed">
-        Seu cartão passou para verificação antifraude. O pedido e o bilhete do sorteio (se elegível) só são confirmados após a aprovação final. Atualizações serão enviadas para{' '}
-        <strong className="text-white underline">
-          {reviewPaymentDetails.customerEmail || customerEmail || 'seu e-mail'}
-        </strong>.
-      </p>
-    </div>
-
-    <div className="p-4 bg-zinc-950 border border-zinc-800 rounded-xl text-left space-y-2.5">
-      <div className="flex items-center justify-between text-xs text-zinc-400">
-        <span>Status do Pagamento:</span>
-        <span className="text-amber-300 font-bold">Em Análise</span>
-      </div>
-      <div className="flex items-center justify-between text-xs text-zinc-400">
-        <span>Valor Total:</span>
-        <span className="text-white font-bold font-oswald text-sm">
-          R$ {(reviewPaymentDetails.amount ?? total).toFixed(2).replace('.', ',')}
-        </span>
-      </div>
-      <div className="flex items-center justify-between text-xs text-zinc-400">
-        <span>Forma de Pagamento:</span>
-        <span className="text-zinc-200 font-semibold">Cartão em Análise de Segurança</span>
-      </div>
-    </div>
-
-    <div className="space-y-2 pt-2">
-      <button
-        type="button"
-        onClick={() => {
-          setReviewPaymentDetails(null);
-          setStep('cart');
-          onClearCart();
-          onClose();
-          if (onOpenTracking && reviewPaymentDetails.paymentId) {
-            onOpenTracking(String(reviewPaymentDetails.paymentId));
-          }
-        }}
-        className="w-full px-6 py-3.5 bg-zinc-800 hover:bg-zinc-700 text-white font-black text-xs rounded-xl uppercase tracking-wider cursor-pointer transition-all flex items-center justify-center gap-2"
-      >
-        <Truck className="w-4 h-4" />
-        <span>ACOMPANHAR STATUS DO PEDIDO</span>
-      </button>
-
-      <button
-        type="button"
-        onClick={() => {
-          setReviewPaymentDetails(null);
-          setStep('cart');
-          onClearCart();
-          onClose();
-        }}
-        className="w-full px-6 py-3 bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-zinc-300 hover:text-white font-bold text-xs rounded-xl uppercase tracking-wider cursor-pointer transition-all"
-      >
-        Continuar Comprando
-      </button>
-    </div>
-  </div>
             // 3. EMPTY CART
             ) : items.length === 0 ? (
               <div className="py-20 text-center space-y-3">

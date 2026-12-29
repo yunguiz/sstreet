@@ -3,6 +3,7 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import path from 'path';
 import { isProductHidden } from './src/lib/hiddenProducts.js';
+import { getSneakerPromoPricing } from './src/lib/promoPricing.js';
 import {
   clearImageCache,
   extractImagesFromBlingItem,
@@ -1458,6 +1459,7 @@ export function registerBlingRoutes(
             const realStock = stockMap[p.id] !== undefined
               ? stockMap[p.id]
               : (p.estoque?.saldoVirtualTotal ?? p.estoque?.saldoFisicoTotal ?? p.estoque?.saldoFisico ?? (stockApiSucceeded ? 0 : 0));
+            const promo = getSneakerPromoPricing({ name: p.nome });
             return {
               id: `bling-${p.id}`,
               blingId: p.id,
@@ -1465,7 +1467,8 @@ export function registerBlingRoutes(
               name: p.nome,
               code: p.codigo,
               sku: p.codigo,
-              price: p.preco || 0,
+              price: promo ? promo.price : (p.preco || 0),
+              ...(promo ? { originalPrice: promo.originalPrice } : {}),
               stock: Math.max(0, Number(realStock) || 0),
               stockCount: Math.max(0, Number(realStock) || 0),
               status: p.situacao,

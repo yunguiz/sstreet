@@ -249,6 +249,8 @@ export interface TransparentCardPaymentResponse {
   amount?: number;
   installments?: number;
   paymentMethodId?: string;
+  paymentTypeId?: string;
+  paymentMethodLabel?: string;
   dateApproved?: string;
   orderNumber?: string;
   orderId?: number;

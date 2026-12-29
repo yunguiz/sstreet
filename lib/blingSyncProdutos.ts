@@ -18,7 +18,8 @@ import {
   parseBlingVariantMeta,
   sortSizes,
 } from '../src/lib/catalogVariants.js';
-import { isExcludedCatalogItem } from '../src/lib/hiddenProducts.js';
+import { isAlwaysVisibleCatalogItem, isExcludedCatalogItem } from '../src/lib/hiddenProducts.js';
+import { getSneakerPromoPricing } from '../src/lib/promoPricing.ts';
 
 export { BLING_OFFICIAL_API_BASE, BLING_API_BASE };
 
@@ -1109,9 +1110,16 @@ export async function syncBlingProdutosPageToFirestore(
             ? Math.max(0, group.estoqueDireto ?? 0)
             : Math.max(0, Number(existingData?.estoque ?? 0));
 
+      const alwaysVisibleInStore = isAlwaysVisibleCatalogItem({
+        id: group.docId,
+        blingId: group.blingId,
+        name: effectiveName,
+        integration: { sku: effectiveSku, blingId: group.blingId },
+      });
+
       const payload: Record<string, unknown> = {
         blingId: group.blingId,
-        ativo: !excludedFromStore && effectiveStock > 0,
+        ativo: !excludedFromStore && (effectiveStock > 0 || alwaysVisibleInStore),
         deletedInBling: false,
         updatedAt: FieldValue.serverTimestamp(),
         syncedAtIso: nowIso,
@@ -1119,10 +1127,19 @@ export async function syncBlingProdutosPageToFirestore(
         ...(checkedAtTs ? { detailCheckedAt: checkedAtTs } : {}),
       };
 
+      const sneakerPromo = getSneakerPromoPricing({
+        name: effectiveName,
+        category: effectiveCat,
+        subcategory: effectiveSubcat,
+      });
+
       if (group.hasParentRecord) {
         payload.nome = group.nome;
         payload.codigo = group.codigo;
-        payload.preco = group.preco ?? 0;
+        payload.preco = sneakerPromo ? sneakerPromo.price : (group.preco ?? 0);
+        if (sneakerPromo) {
+          payload.originalPrice = sneakerPromo.originalPrice;
+        }
         payload.estoque = effectiveStock;
         payload.pendingParentSync = false;
         if (shouldUpdateImages) {
@@ -1153,7 +1170,10 @@ export async function syncBlingProdutosPageToFirestore(
         ) {
           payload.imagemURL = mergedImagemURL;
         }
-        if (group.preco !== undefined && group.preco > 0 && !(Number(existingData?.preco || 0) > 0)) {
+        if (sneakerPromo) {
+          payload.preco = sneakerPromo.price;
+          payload.originalPrice = sneakerPromo.originalPrice;
+        } else if (group.preco !== undefined && group.preco > 0 && !(Number(existingData?.preco || 0) > 0)) {
           payload.preco = group.preco;
         }
         if (group.descricao && !existingData?.descricao) payload.descricao = group.descricao;

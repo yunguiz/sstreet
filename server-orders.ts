@@ -38,6 +38,11 @@ export interface StoredOrder {
   trackingNumber?: string | null;
   trackingUrl?: string | null;
   paymentMethod: string;
+  paymentType?: string;
+  paymentMethodId?: string;
+  paymentStatusDetail?: string;
+  installments?: number;
+  orderSummary?: string;
   paymentId: string | number;
   pendingPaymentId?: string;
   endToEndId?: string;
@@ -694,9 +699,45 @@ async function lookupExistingBlingOrderByStoreNumber(orderNumber: string): Promi
   return null;
 }
 
+function buildOrderSummary(items: StoredOrderItem[], total: number): string {
+  const validItems = Array.isArray(items) ? items.filter((it) => it && it.name) : [];
+  if (validItems.length === 0) {
+    return `Pedido R$ ${Number(total || 0).toFixed(2).replace('.', ',')}`;
+  }
+  const parts = validItems.slice(0, 4).map((it) => {
+    const qty = Number(it.quantity || 1);
+    const size = it.selectedSize ? ` (${it.selectedSize})` : '';
+    return `${qty}x ${it.name}${size}`;
+  });
+  const suffix = validItems.length > 4 ? ` +${validItems.length - 4} item(ns)` : '';
+  return `${parts.join(', ')}${suffix}`;
+}
+
+function isCardPaymentHint(paymentMethod?: string, paymentType?: string, pendingPaymentId?: string): boolean {
+  const typeLower = String(paymentType || '').toLowerCase();
+  if (typeLower.includes('card')) return true;
+  const methodLower = String(paymentMethod || '').toLowerCase();
+  if (
+    methodLower.includes('cartão') ||
+    methodLower.includes('cartao') ||
+    methodLower.includes('crédito') ||
+    methodLower.includes('credito') ||
+    methodLower.includes('débito') ||
+    methodLower.includes('debito') ||
+    methodLower.includes('credit_card') ||
+    methodLower.includes('debit_card') ||
+    methodLower.includes('prepaid_card')
+  ) {
+    return true;
+  }
+  if (String(pendingPaymentId || '').toLowerCase().startsWith('card_st_')) return true;
+  return false;
+}
+
 async function syncOrderToBling(params: {
   orderNumber: string;
   paymentMethod: string;
+  paymentStatus?: string;
   paymentId: string | number;
   customer: {
     name?: string;
@@ -794,52 +835,38 @@ async function syncOrderToBling(params: {
   const paymentMethodBlingId = await getBlingPaymentMethodId(params.paymentMethod);
 
   const blingStoreId = getBlingStoreId();
-const isStorePickup =
-    String((params as any).shippingCarrier || '').toLowerCase().includes('retirada') ||
-    !params.shippingAddress?.street;
-
-  const addr = params.shippingAddress;
-  const deliverySummary = isStorePickup
-    ? 'MODALIDADE: RETIRADA NA LOJA FÍSICA (Av. João Pinheiro, 353 - Centro, Itabira - MG)'
-    : `MODALIDADE: ENTREGA (${(params as any).shippingCarrier || 'Transportadora'}) | Endereço: ${addr?.street || ''}, ${addr?.number || 'S/N'}${addr?.complement ? ` (${addr.complement})` : ''} - ${addr?.neighborhood || 'Centro'}, ${addr?.city || ''}/${(addr?.state || '').toUpperCase().slice(0, 2)} - CEP: ${(addr?.zip || '').replace(/\D/g, '')}`;
+  const isApprovedOrder = !params.paymentStatus || params.paymentStatus === 'paid' || params.paymentStatus === 'approved';
 
   const blingPayload: Record<string, any> = {
     numeroLoja: params.orderNumber,
     data: todayDate,
     dataSaida: todayDate,
     loja: { id: blingStoreId },
+    ...(isApprovedOrder ? { situacao: { id: 9 } } : {}),
     contato: { id: contactId },
-    observacoes: `[STREET STORE SITE] Pedido ${params.orderNumber} | ${deliverySummary} | Pago via ${params.paymentMethod} (MP ID: ${params.paymentId}) | Cliente: ${params.customer.name || 'Cliente'} (${params.customer.email})${params.customer.phone ? ` | WhatsApp: ${params.customer.phone}` : ''}`,
+    observacoes: `[STREET STORE SITE] Pedido ${params.orderNumber} | Pago via ${params.paymentMethod} (MP ID: ${params.paymentId}) | Cliente: ${params.customer.name || 'Cliente'} (${params.customer.email})${params.customer.phone ? ` | WhatsApp: ${params.customer.phone}` : ''}`,
     itens: blingItems,
   };
 
-  if (!isStorePickup || shippingDiff > 0) {
+  if (params.shippingAddress?.street || shippingDiff > 0) {
     blingPayload.transporte = {
       fretePorConta: shippingDiff > 0 ? 0 : 9,
       frete: shippingDiff,
-      etiqueta: isStorePickup
+      ...(params.shippingAddress?.street
         ? {
-            nome: params.customer.name || 'Retirada na Loja',
-            endereco: 'Avenida João Pinheiro',
-            numero: '353',
-            complemento: 'Retirada na Loja Física',
-            municipio: 'Itabira',
-            uf: 'MG',
-            cep: '35900539',
-            bairro: 'Centro',
-            nomePais: 'BRASIL',
+            etiqueta: {
+              nome: params.shippingAddress.name || params.customer.name || 'Cliente Street Store',
+              endereco: params.shippingAddress.street,
+              numero: params.shippingAddress.number || 'S/N',
+              complemento: params.shippingAddress.complement || '',
+              municipio: params.shippingAddress.city || '',
+              uf: (params.shippingAddress.state || '').toUpperCase().slice(0, 2),
+              cep: (params.shippingAddress.zip || '').replace(/\D/g, ''),
+              bairro: params.shippingAddress.neighborhood || 'Centro',
+              nomePais: 'BRASIL',
+            },
           }
-        : {
-            nome: (addr as any)?.name || params.customer.name || 'Cliente Street Store',
-            endereco: addr?.street || '',
-            numero: addr?.number || 'S/N',
-            complemento: addr?.complement || '',
-            municipio: addr?.city || '',
-            uf: (addr?.state || '').toUpperCase().slice(0, 2),
-            cep: (addr?.zip || '').replace(/\D/g, ''),
-            bairro: addr?.neighborhood || 'Centro',
-            nomePais: 'BRASIL',
-          },
+        : {}),
     };
   }
 
@@ -856,6 +883,9 @@ const isStorePickup =
 
   let primaryErrorMsg = '';
   try {
+    console.log(
+      `[Orders Store] Enviando pedido ${params.orderNumber} para Bling ERP (loja: ${blingStoreId}, situacao: ${isApprovedOrder ? 9 : 'padrao'}, metodo: ${params.paymentMethod}, MP ID: ${params.paymentId})...`
+    );
     const blingRes = await fetchFromBling('/pedidos/vendas', {
       method: 'POST',
       body: JSON.stringify(blingPayload),
@@ -989,6 +1019,11 @@ export async function createStoreOrder(params: {
   shippingServiceId?: number;
   shippingCarrier?: string;
   paymentMethod: string;
+  paymentType?: string;
+  paymentMethodId?: string;
+  paymentStatusDetail?: string;
+  installments?: number;
+  orderSummary?: string;
   paymentId: string | number;
   pendingPaymentId?: string;
   endToEndId?: string;
@@ -1035,45 +1070,130 @@ export async function createStoreOrder(params: {
       existing.pendingPaymentId = params.pendingPaymentId;
       updated = true;
     }
+    if (existing.paymentStatus !== 'paid') {
+      existing.paymentStatus = 'paid';
+      existing.paidAt = existing.paidAt || params.paidAt || new Date().toISOString();
+      updated = true;
+    }
+    if (params.paymentMethod && (!existing.paymentMethod || existing.paymentMethod.toLowerCase().includes('online'))) {
+      existing.paymentMethod = params.paymentMethod;
+      updated = true;
+    }
+    if (params.paymentType && !existing.paymentType) {
+      existing.paymentType = params.paymentType;
+      updated = true;
+    }
+    if (params.paymentMethodId && !existing.paymentMethodId) {
+      existing.paymentMethodId = params.paymentMethodId;
+      updated = true;
+    }
+    if (params.paymentStatusDetail && !existing.paymentStatusDetail) {
+      existing.paymentStatusDetail = params.paymentStatusDetail;
+      updated = true;
+    }
+    if (params.installments && !existing.installments) {
+      existing.installments = Number(params.installments);
+      updated = true;
+    }
+    if ((!existing.products || existing.products.length === 0) && Array.isArray(params.items) && params.items.length > 0) {
+      existing.products = params.items.map((it) => ({
+        name: it.name,
+        price: Number(it.price || 0),
+        quantity: Number(it.quantity || 1),
+        variant: it.selectedSize || 'Tamanho Único',
+        ...(it.selectedColor ? { color: it.selectedColor } : {}),
+        sku: it.sku,
+        variantId: it.variantId,
+        image: it.image || '',
+      }));
+      updated = true;
+    }
+    if (!existing.orderSummary) {
+      const summaryItems =
+        params.items && params.items.length > 0
+          ? params.items
+          : (existing.products || []).map((p) => ({
+              name: p.name,
+              price: p.price,
+              quantity: p.quantity,
+              selectedSize: p.variant,
+              selectedColor: p.color,
+              sku: p.sku,
+              variantId: p.variantId,
+              image: p.image,
+            }));
+      existing.orderSummary = params.orderSummary || buildOrderSummary(summaryItems, existing.total);
+      updated = true;
+    }
+    if (!existing.shippingAddress && params.shippingAddress) {
+      existing.shippingAddress = {
+        name: params.shippingAddress.name || existing.customer.name || 'Cliente Street Store',
+        address: params.shippingAddress.street || 'Rua Principal',
+        number: params.shippingAddress.number || 'S/N',
+        locality: params.shippingAddress.neighborhood || 'Centro',
+        city: params.shippingAddress.city || 'Itabira',
+        province: params.shippingAddress.state || 'MG',
+        zipcode: (params.shippingAddress.zip || '').replace(/\D/g, ''),
+        country: 'BR',
+      };
+      updated = true;
+    }
 
     // If previous save missed Bling sync and skipBling is false, retry Bling sync idempotently
     if (!existing.blingOrderId && !params.skipBling) {
-      const blingSync = await syncOrderToBling({
-        orderNumber: existing.orderNumber,
-        paymentMethod: existing.paymentMethod,
-        paymentId: existing.paymentId,
-        customer: existing.customer,
-        items: (params.items && params.items.length > 0) ? params.items : existing.products.map((p) => ({
-          name: p.name,
-          price: p.price,
-          quantity: p.quantity,
-          sku: p.sku,
-          variantId: p.variantId,
-          selectedSize: p.variant,
-          selectedColor: p.color,
-          image: p.image,
-        })),
-        shippingAddress: params.shippingAddress,
-        total: existing.total,
-        nowIso: existing.createdAt,
-      });
-      existing.blingSyncAttempts = (existing.blingSyncAttempts || 0) + 1;
-      existing.lastBlingSyncAt = new Date().toISOString();
-      if (blingSync.blingOrderId) {
-        existing.blingOrderId = blingSync.blingOrderId;
-        existing.blingOrderNumber = blingSync.blingOrderNumber;
-        existing.blingSyncStatus = 'synced';
-        existing.blingSyncError = null;
-      } else {
+      try {
+        const blingSync = await syncOrderToBling({
+          orderNumber: existing.orderNumber,
+          paymentMethod: existing.paymentMethod,
+          paymentStatus: 'paid',
+          paymentId: existing.paymentId,
+          customer: existing.customer,
+          items: (params.items && params.items.length > 0) ? params.items : existing.products.map((p) => ({
+            name: p.name,
+            price: p.price,
+            quantity: p.quantity,
+            sku: p.sku,
+            variantId: p.variantId,
+            selectedSize: p.variant,
+            selectedColor: p.color,
+            image: p.image,
+          })),
+          shippingAddress: params.shippingAddress,
+          total: existing.total,
+          nowIso: existing.paidAt || existing.createdAt,
+        });
+        existing.blingSyncAttempts = (existing.blingSyncAttempts || 0) + 1;
+        existing.lastBlingSyncAt = new Date().toISOString();
+        if (blingSync.blingOrderId) {
+          existing.blingOrderId = blingSync.blingOrderId;
+          existing.blingOrderNumber = blingSync.blingOrderNumber;
+          existing.blingSyncStatus = 'synced';
+          existing.blingSyncError = null;
+        } else {
+          existing.blingSyncStatus = 'failed';
+          existing.blingSyncError = blingSync.error || 'Falha temporária ao enviar pedido ao Bling ERP';
+        }
+      } catch (blingErr: any) {
+        existing.blingSyncAttempts = (existing.blingSyncAttempts || 0) + 1;
+        existing.lastBlingSyncAt = new Date().toISOString();
         existing.blingSyncStatus = 'failed';
-        existing.blingSyncError = blingSync.error || 'Falha temporária ao enviar pedido ao Bling ERP';
+        existing.blingSyncError = blingErr?.message || String(blingErr);
+        console.error(`[Orders Store] Erro ao reenviar pedido existente ${existing.orderNumber} para Bling:`, existing.blingSyncError);
       }
       updated = true;
     }
 
     if (updated) {
-      upsertOrderInLocalDb(existing);
-      await saveOrderToFirestore(existing);
+      try {
+        upsertOrderInLocalDb(existing);
+      } catch (localErr) {
+        console.error(`[Orders Store] Erro ao atualizar pedido existente ${existing.orderNumber} localmente:`, localErr);
+      }
+      try {
+        await saveOrderToFirestore(existing);
+      } catch (fsErr) {
+        console.error(`[Orders Store] Erro ao atualizar pedido existente ${existing.orderNumber} no Firestore:`, fsErr);
+      }
     }
 
     return {
@@ -1104,6 +1224,11 @@ export async function createStoreOrder(params: {
     trackingNumber: null,
     trackingUrl: null,
     paymentMethod: params.paymentMethod,
+    ...(params.paymentType ? { paymentType: params.paymentType } : {}),
+    ...(params.paymentMethodId ? { paymentMethodId: params.paymentMethodId } : {}),
+    ...(params.paymentStatusDetail ? { paymentStatusDetail: params.paymentStatusDetail } : {}),
+    ...(params.installments ? { installments: Number(params.installments) } : {}),
+    orderSummary: params.orderSummary || buildOrderSummary(params.items || [], params.total),
     paymentId: String(params.paymentId),
     ...(params.pendingPaymentId ? { pendingPaymentId: params.pendingPaymentId } : {}),
     ...(params.endToEndId ? { endToEndId: params.endToEndId } : {}),
@@ -1148,9 +1273,19 @@ export async function createStoreOrder(params: {
 
   // CRITICAL: Save paid order to local DB & Firestore IMMEDIATELY BEFORE Bling / Melhor Envio calls.
   // Temporary Bling 429 or network timeouts MUST NEVER block saving the paid order or leave it stuck in pending_payments.
-  upsertOrderInLocalDb(newOrder);
-  await saveOrderToFirestore(newOrder);
-  console.log(`[Orders Store] Pedido pago ${orderNumber} persistido em orders (ID pagamento: ${newOrder.paymentId}).`);
+  try {
+    upsertOrderInLocalDb(newOrder);
+  } catch (localErr) {
+    console.error(`[Orders Store] Erro ao salvar pedido ${orderNumber} localmente:`, localErr);
+  }
+  try {
+    await saveOrderToFirestore(newOrder);
+  } catch (fsErr) {
+    console.error(`[Orders Store] Erro ao salvar pedido ${orderNumber} no Firestore:`, fsErr);
+  }
+  console.log(
+    `[Orders Store] Pedido pago ${orderNumber} persistido em orders (ID pagamento: ${newOrder.paymentId}, método: ${newOrder.paymentMethod}, tipo: ${newOrder.paymentType || 'n/d'}).`
+  );
 
   let postSaveDirty = false;
 
@@ -1162,6 +1297,7 @@ export async function createStoreOrder(params: {
       const blingSync = await syncOrderToBling({
         orderNumber,
         paymentMethod: params.paymentMethod,
+        paymentStatus: 'paid',
         paymentId: params.paymentId,
         customer: newOrder.customer,
         items: params.items || [],
@@ -1317,63 +1453,83 @@ export async function retryPendingBlingOrders(options?: {
     }
 
     for (const order of toSync) {
-      const blingRes = await syncOrderToBling({
-        orderNumber: order.orderNumber,
-        paymentMethod: order.paymentMethod,
-        paymentId: order.paymentId,
-        customer: order.customer,
-        items: (order.products || []).map((p) => ({
-          name: p.name,
-          price: p.price,
-          quantity: p.quantity,
-          sku: p.sku,
-          variantId: p.variantId,
-          selectedSize: p.variant,
-          selectedColor: p.color,
-          image: p.image,
-        })),
-        shippingAddress: order.shippingAddress
-          ? {
-              street: order.shippingAddress.address,
-              number: order.shippingAddress.number,
-              neighborhood: order.shippingAddress.locality,
-              city: order.shippingAddress.city,
-              state: order.shippingAddress.province,
-              zip: order.shippingAddress.zipcode,
-              name: order.shippingAddress.name,
-            }
-          : undefined,
-        total: order.total,
-        nowIso: order.paidAt || order.createdAt || new Date().toISOString(),
-      });
-
-      order.blingSyncAttempts = (order.blingSyncAttempts || 0) + 1;
-      order.lastBlingSyncAt = new Date().toISOString();
-
-      if (blingRes.blingOrderId) {
-        order.blingOrderId = blingRes.blingOrderId;
-        order.blingOrderNumber = blingRes.blingOrderNumber;
-        order.blingSyncStatus = 'synced';
-        order.blingSyncError = null;
-        synced++;
-        details.push({
+      try {
+        const blingRes = await syncOrderToBling({
           orderNumber: order.orderNumber,
+          paymentMethod: order.paymentMethod,
+          paymentStatus: order.paymentStatus,
           paymentId: order.paymentId,
-          blingOrderId: blingRes.blingOrderId,
+          customer: order.customer,
+          items: (order.products || []).map((p) => ({
+            name: p.name,
+            price: p.price,
+            quantity: p.quantity,
+            sku: p.sku,
+            variantId: p.variantId,
+            selectedSize: p.variant,
+            selectedColor: p.color,
+            image: p.image,
+          })),
+          shippingAddress: order.shippingAddress
+            ? {
+                street: order.shippingAddress.address,
+                number: order.shippingAddress.number,
+                neighborhood: order.shippingAddress.locality,
+                city: order.shippingAddress.city,
+                state: order.shippingAddress.province,
+                zip: order.shippingAddress.zipcode,
+                name: order.shippingAddress.name,
+              }
+            : undefined,
+          total: order.total,
+          nowIso: order.paidAt || order.createdAt || new Date().toISOString(),
         });
-      } else {
+
+        order.blingSyncAttempts = (order.blingSyncAttempts || 0) + 1;
+        order.lastBlingSyncAt = new Date().toISOString();
+
+        if (blingRes.blingOrderId) {
+          order.blingOrderId = blingRes.blingOrderId;
+          order.blingOrderNumber = blingRes.blingOrderNumber;
+          order.blingSyncStatus = 'synced';
+          order.blingSyncError = null;
+          synced++;
+          details.push({
+            orderNumber: order.orderNumber,
+            paymentId: order.paymentId,
+            blingOrderId: blingRes.blingOrderId,
+          });
+        } else {
+          order.blingSyncStatus = 'failed';
+          order.blingSyncError = blingRes.error || 'Erro ao enviar pedido para Bling ERP';
+          failed++;
+          details.push({
+            orderNumber: order.orderNumber,
+            paymentId: order.paymentId,
+            error: order.blingSyncError,
+          });
+        }
+      } catch (err: any) {
+        const errMsg = err?.message || String(err);
+        order.blingSyncAttempts = (order.blingSyncAttempts || 0) + 1;
+        order.lastBlingSyncAt = new Date().toISOString();
         order.blingSyncStatus = 'failed';
-        order.blingSyncError = blingRes.error || 'Erro ao enviar pedido para Bling ERP';
+        order.blingSyncError = errMsg;
         failed++;
         details.push({
           orderNumber: order.orderNumber,
           paymentId: order.paymentId,
-          error: order.blingSyncError,
+          error: errMsg,
         });
+        console.error(`[Orders Retry Bling] Falha inesperada ao reenviar ${order.orderNumber}:`, errMsg);
       }
 
-      upsertOrderInLocalDb(order);
-      await saveOrderToFirestore(order);
+      try {
+        upsertOrderInLocalDb(order);
+        await saveOrderToFirestore(order);
+      } catch (persistErr) {
+        console.error(`[Orders Retry Bling] Erro ao persistir status do pedido ${order.orderNumber}:`, persistErr);
+      }
     }
 
     return { checked: toSync.length, synced, failed, details };
@@ -1497,6 +1653,7 @@ function isPendingPixExpired(p: Record<string, any>, nowMs: number = Date.now())
 
 function isStoredOrderExpiredPendingPix(o: StoredOrder, nowMs: number = Date.now()): boolean {
   if (o.paymentStatus !== 'pending') return false;
+  if (isCardPaymentHint(o.paymentMethod, o.paymentType, o.pendingPaymentId)) return false;
   const isPix = Boolean(o.pendingPaymentId) || String(o.paymentMethod || '').toLowerCase().includes('pix');
   if (!isPix) return false;
   const expMs =
@@ -1512,28 +1669,46 @@ function mapPendingPaymentToStoredOrder(p: Record<string, any>, docId: string): 
   const idStr = String(p.id || docId);
   const createdMs = resolvePendingCreatedAtMs(p) || Date.now();
   const createdIso = Number.isFinite(createdMs) ? new Date(createdMs).toISOString() : new Date().toISOString();
-  const expiresAtMs = resolvePendingExpiresAtMs(p) || createdMs + PIX_EXPIRATION_MS;
-  const expiresAtIso = new Date(expiresAtMs).toISOString();
+  const isCard = isCardPaymentHint(p.paymentMethod, p.paymentType, p.externalReference || idStr);
+  const expiresAtMs = isCard ? 0 : (resolvePendingExpiresAtMs(p) || createdMs + PIX_EXPIRATION_MS);
+  const expiresAtIso = expiresAtMs > 0 ? new Date(expiresAtMs).toISOString() : undefined;
   const shortNumeric = idStr.replace(/\D/g, '').slice(-5) || '0';
-  const resolvedPixCode = String(p.pixCopyPaste || p.qrCode || p.qr_code || '').trim();
-  const resolvedQrBase64 = String(p.qrCodeBase64 || p.qr_code_base64 || '').trim();
+  const resolvedPixCode = isCard ? '' : String(p.pixCopyPaste || p.qrCode || p.qr_code || '').trim();
+  const resolvedQrBase64 = isCard ? '' : String(p.qrCodeBase64 || p.qr_code_base64 || '').trim();
+  const defaultPrefix = isCard ? 'CARD' : 'PIX';
+  const mappedItems: StoredOrderItem[] = Array.isArray(p.items)
+    ? p.items.map((it: any) => ({
+        name: String(it.name || 'Peça Street Store'),
+        price: Number(it.price || 0),
+        quantity: Number(it.quantity || 1),
+        selectedSize: it.selectedSize || 'Tamanho Único',
+        selectedColor: it.selectedColor,
+        sku: it.sku,
+        variantId: it.variantId,
+        image: it.image || '',
+      }))
+    : [];
   return {
     orderId: Number(shortNumeric) || 0,
-    orderNumber: p.orderNumber || `PIX-${idStr.slice(-6).toUpperCase()}`,
+    orderNumber: p.orderNumber || `${defaultPrefix}-${idStr.slice(-6).toUpperCase()}`,
     status: 'open',
     paymentStatus: p.status === 'approved' ? 'paid' : 'pending',
     shippingStatus: 'unshipped',
     shippingCarrier: p.shippingCarrier || 'Correios / Transportadora',
     trackingNumber: null,
     trackingUrl: null,
-    paymentMethod: p.paymentMethod || 'Pix Instantâneo Mercado Pago',
+    paymentMethod: p.paymentMethod || (isCard ? 'Cartão Mercado Pago' : 'Pix Instantâneo Mercado Pago'),
+    ...(p.paymentType ? { paymentType: String(p.paymentType) } : {}),
+    ...(p.paymentMethodId ? { paymentMethodId: String(p.paymentMethodId) } : {}),
+    ...(p.statusDetail ? { paymentStatusDetail: String(p.statusDetail) } : {}),
+    ...(p.installments ? { installments: Number(p.installments) } : {}),
+    orderSummary: buildOrderSummary(mappedItems, Number(p.amount || 0)),
     paymentId: idStr,
     pendingPaymentId: idStr,
-    expiresAt: expiresAtIso,
-    expiresAtMs,
+    ...(expiresAtIso ? { expiresAt: expiresAtIso, expiresAtMs } : {}),
     ...(resolvedPixCode ? { qrCode: resolvedPixCode, pixCopyPaste: resolvedPixCode } : {}),
     ...(resolvedQrBase64 ? { qrCodeBase64: resolvedQrBase64 } : {}),
-    ...(p.pixKey ? { pixKey: String(p.pixKey) } : {}),
+    ...(p.pixKey && !isCard ? { pixKey: String(p.pixKey) } : {}),
     ...(p.userId || p.payer?.uid ? { userId: String(p.userId || p.payer?.uid) } : {}),
     customer: {
       ...(p.userId || p.payer?.uid ? { uid: String(p.userId || p.payer?.uid) } : {}),
