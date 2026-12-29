@@ -10,6 +10,7 @@ import type { AuthModalMode } from './components/CustomerAuthModal';
 import { Product, ProductCategory, CartItem } from './types';
 import { getLiveCatalog } from './services/catalog';
 import { MiamiRaffleHeroBanner } from './components/MiamiRaffleHeroBanner';
+import { SneakersPromoBanner } from './components/SneakersPromoBanner';
 import {
   CustomerProfile,
   logoutCustomer,
@@ -486,6 +487,23 @@ function StorefrontApp() {
           <Hero
             onExploreCatalog={scrollToCatalog}
             onExplorePartners={scrollToPartners}
+          />
+
+          {/* 3C. Original Sneakers Promo Banner (Hocks, Qix, Tesla) */}
+          <SneakersPromoBanner
+            products={products}
+            onSelectBrandSneakers={(brandQuery) => {
+              setActiveCategory('calcados');
+              setActiveSubcategory(undefined);
+              setBrandFilter(brandQuery);
+              scrollToCatalog();
+            }}
+            onViewAllSneakers={() => {
+              setActiveCategory('calcados');
+              setActiveSubcategory(undefined);
+              setBrandFilter(undefined);
+              scrollToCatalog();
+            }}
           />
 
           {/* 4. Clean Catalog Section */}
